@@ -1,6 +1,16 @@
 settings:
   poll_interval_sec: 30
   log_dir: /home/mm/dev/il-visual-tactile/data/training/logs/queue
+  log_retention_days: 3
+  max_log_files: 20
+  log_cleanup_interval_sec: 1800
+  history_archive_after_days: 2
+  max_completed_in_queue: 5
+  history_retention_days: 30
+  max_history_entries: 100
+  failure_alert_desktop: true
+  failure_alert_webhook: ''
+  failure_alert_cmd: ''
   local_code_dir: /home/mm/dev/il-visual-tactile/third_party/ManiFlow_Policy/ManiFlow
   local_zarr_dir: /home/mm/dev/il-visual-tactile/data/datasets/zarr_datasets
   local_outputs_dir: /home/mm/dev/il-visual-tactile/data/training/models
@@ -22,7 +32,7 @@ workers:
     output_dir: /ros2_ws/data/training/models
   cell_pc:
     display_name: Kitty3 (Bosch)
-    enabled: false
+    enabled: true
     type: ssh
     connection: ethernet
     target: cell-pc
@@ -36,6 +46,7 @@ workers:
     zarr_dir: /home/adm-cell/maniflow_worker/data/zarr_datasets
     output_dir: /home/adm-cell/maniflow_worker/data/outputs
     cleanup_remote_after_sync: true
+    no_in_memory: false
   monty3:
     display_name: Monty3 (Gopal)
     enabled: false
@@ -68,57 +79,75 @@ workers:
     zarr_dir: /home/monty2/training_ws/data/zarr_datasets
     output_dir: /home/monty2/training_ws/data/outputs
     cleanup_remote_after_sync: true
-disconnected_workers:
-  monty:
-    worker: monty
-    job_id: prg_0006_reg_only
-    disconnected_at: '2026-11-10 18:53:44'
-    exit_code: 255
-    reason: ssh_disconnect (exit 255)
+disconnected_workers: {}
 jobs:
-- id: prg_0004_multitask
+- id: prg_0007_mt_inv_freq
   type: progress_head
   split_json: progress_split_70_30.json
   epochs: 30
   batch_size: 128
   lr: 0.001
-  extra_args: --progress_loss_weight 1.0 --state_loss_weight 0.5 --wandb_project ManiFlow
-    --wandb_name prg_0004_multitask_baseline
+  extra_args: --progress_loss_weight 1.0 --state_loss_weight 1.0 --class_weights 0.62,2.48,0.84,1.29
+    --wandb_project ManiFlow --wandb_name prg_0007_mt_inv_freq
   seed: 42
   status: completed
   worker: local_pc
-  started_at: '2026-11-10 18:20:27'
-  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261110_182027_prg_0004_multitask_local_pc.log
-  finished_at: '2026-11-10 19:01:25'
-- id: prg_0005_cls_only
+  started_at: '2026-11-11 13:30:04'
+  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261111_133004_prg_0007_mt_inv_freq_local_pc.log
+  finished_at: '2026-11-11 14:12:25'
+- id: prg_0008_mt_sqrt_inv
   type: progress_head
   split_json: progress_split_70_30.json
   epochs: 30
   batch_size: 128
   lr: 0.001
-  extra_args: --progress_loss_weight 0.0 --state_loss_weight 0.5 --wandb_project ManiFlow
-    --wandb_name prg_0005_cls_only
+  extra_args: --progress_loss_weight 1.0 --state_loss_weight 1.0 --class_weights 0.71,1.43,0.83,1.03
+    --wandb_project ManiFlow --wandb_name prg_0008_mt_sqrt_inv
   seed: 42
   status: completed
-  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261110_184609_prg_0005_cls_only_cell_pc.log
-  started_at: '2026-11-10 18:46:11'
-  failover_from: cell_pc
-  failover_at: '2026-11-10 18:46:08'
   worker: cell_pc
-  finished_at: '2026-11-10 19:19:26'
-- id: prg_0006_reg_only
+  started_at: '2026-11-11 14:16:07'
+  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261111_141605_prg_0008_mt_sqrt_inv_cell_pc.log
+  finished_at: '2026-11-11 14:47:08'
+- id: prg_0010_cls_inv_freq
   type: progress_head
   split_json: progress_split_70_30.json
   epochs: 30
   batch_size: 128
   lr: 0.001
-  extra_args: --progress_loss_weight 1.0 --state_loss_weight 0.0 --wandb_project ManiFlow
-    --wandb_name prg_0006_reg_only
+  extra_args: --progress_loss_weight 0.0 --state_loss_weight 1.0 --class_weights 0.62,2.48,0.84,1.29
+    --wandb_project ManiFlow --wandb_name prg_0010_cls_inv_freq
   seed: 42
   status: completed
-  started_at: '2026-11-10 19:01:25'
-  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261110_190125_prg_0006_reg_only_local_pc.log
-  failover_from: monty
-  failover_at: '2026-11-10 18:53:44'
   worker: local_pc
-  finished_at: '2026-11-10 19:40:56'
+  started_at: '2026-11-11 14:13:47'
+  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261111_141347_prg_0010_cls_inv_freq_local_pc.log
+  finished_at: '2026-11-11 15:10:41'
+- id: prg_0011_cls_sqrt_inv
+  type: progress_head
+  split_json: progress_split_70_30.json
+  epochs: 30
+  batch_size: 128
+  lr: 0.001
+  extra_args: --progress_loss_weight 0.0 --state_loss_weight 1.0 --class_weights 0.71,1.43,0.83,1.03
+    --wandb_project ManiFlow --wandb_name prg_0011_cls_sqrt_inv
+  seed: 42
+  status: completed
+  worker: cell_pc
+  started_at: '2026-11-11 14:47:10'
+  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261111_144708_prg_0011_cls_sqrt_inv_cell_pc.log
+  finished_at: '2026-11-11 15:19:11'
+- id: prg_0012_cls_prioritized
+  type: progress_head
+  split_json: progress_split_70_30.json
+  epochs: 30
+  batch_size: 128
+  lr: 0.001
+  extra_args: --progress_loss_weight 0.0 --state_loss_weight 1.0 --class_weights 0.7,1.5,0.8,2.2
+    --wandb_project ManiFlow --wandb_name prg_0012_cls_prioritized
+  seed: 42
+  status: completed
+  worker: local_pc
+  started_at: '2026-11-11 15:10:41'
+  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261111_151041_prg_0012_cls_prioritized_local_pc.log
+  finished_at: '2026-11-11 15:52:59'

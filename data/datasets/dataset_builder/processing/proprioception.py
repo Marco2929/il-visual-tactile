@@ -93,11 +93,20 @@ PINCH_FINGERS = (1, 2)  # thumb + index: rj_dg_1_*, rj_dg_2_*
 PINCH_HAND_INDICES = [(f - 1) * JOINTS_PER_FINGER + j
                       for f in PINCH_FINGERS
                       for j in range(JOINTS_PER_FINGER)]
+# Spread (abduction) joint indices for fingers 2-5:
+# rj_dg_2_1 (idx 4), rj_dg_3_1 (idx 8), rj_dg_4_1 (idx 12), rj_dg_5_1 (idx 16)
+SPREAD_HAND_INDICES = (4, 8, 12, 16)
+NO_SPREAD_HAND_INDICES = [i for i in range(TESOLLO_HAND_DOF) if i not in SPREAD_HAND_INDICES]
 
 
 def pinch_hand_indices() -> list:
     """Return the 8 hand-local joint indices for thumb + index pinch."""
     return list(PINCH_HAND_INDICES)
+
+
+def no_spread_hand_indices() -> list:
+    """Return the 16 hand-local joint indices excluding spread on fingers 2-5."""
+    return list(NO_SPREAD_HAND_INDICES)
 
 
 def tesollo_joint_name(finger: int, joint: int) -> str:
@@ -122,8 +131,11 @@ def compute_hand_state(joint_states: np.ndarray, hand_config: Dict) -> np.ndarra
             "yellow", attrs=["bold"]
         )
 
-    if hand_config.get("pinch", False) and hardware == "tesollo":
-        hand_joints = hand_joints[:, pinch_hand_indices()]
+    if hardware == "tesollo":
+        if hand_config.get("pinch", False):
+            hand_joints = hand_joints[:, pinch_hand_indices()]
+        elif hand_config.get("exclude_spread", False):
+            hand_joints = hand_joints[:, no_spread_hand_indices()]
 
     return hand_joints.astype(np.float32)
 

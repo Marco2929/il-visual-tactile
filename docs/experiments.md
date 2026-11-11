@@ -13,7 +13,8 @@ flowchart TD
     Exp2 --> Exp3
     Exp3 --> Rollout["Exp 5: Hardware-Rollouts (rollouts.md)"]
     ProgressInit["Fortschrittsschätzung v2_clean"] --> Exp4["Exp 4: Temporale Glättung Progress Head"]
-    Exp4 --> Rollout
+    Exp4 --> Exp6["Exp 6: Multi-Task vs Cls vs Reg & Class Weighting"]
+    Exp6 --> Rollout["Exp 5: Hardware-Rollouts (rollouts.md)"]
 ```
 
 ---
@@ -97,5 +98,29 @@ flowchart TD
   3. Stabile Konvergenz ohne vorzeitiges Trainings-Plateau.
 * **Ergebnis-Dokumentation:**
   Detaillierte Auswertung in [`investigations/height_modality/height_modality_and_progress_analysis.md`](file:///home/mm/dev/il-visual-tactile/data/rollouts/analysis/investigations/height_modality/height_modality_and_progress_analysis.md#2-auswertung-der-progress-heads-prg_0001prg_0003).
+
+---
+
+### Experiment 6: Progress Head Architektur & Class-Weighting Ablation (`prg_0004`–`prg_0012`)
+
+* **Hypothese:**
+  Eine ungewichtete Multi-Task-Fortschrittsschätzung (`prg_0004`) leidet unter einem Gradientenkonflikt zwischen kontinuierlicher Regression (strebt monoton gegen 1.0) und kurzzeitigem Schlupf (Micro-Slips, die 7–10 Frames anhalten). Durch isolierte Architekturen (Classification-Only `prg_0005`, Regression-Only `prg_0006`) und gezielte Klassen-Gewichtungen (`inv_freq`, `sqrt_inv`, `prioritized`) kann der Micro-Slip-Recall vervielfacht werden, während die End-of-Run-Erkennung bei >99% stabilisiert wird.
+* **Isolierte Variablenänderungen:**
+  1. **Architektur:**
+     - Multi-Task (`mt`): $\mathcal{L} = 1.0 \cdot \text{SmoothL1}(\hat{y}, y) + 1.0 \cdot \text{CE}(\hat{s}, s; w)$
+     - Classification-Only (`cls`): $\mathcal{L} = 1.0 \cdot \text{CE}(\hat{s}, s; w)$
+     - Regression-Only (`reg`): $\mathcal{L} = 1.0 \cdot \text{SmoothL1}(\hat{y}, y)$
+  2. **Class-Weighting-Schemata:**
+     - **Baseline (Unweighted):** $w = [1.0, 1.0, 1.0, 1.0]$ (`prg_0004`, `prg_0005`, `prg_0006`)
+     - **Inverse Frequency (`inv_freq`):** $w = [0.62, 2.48, 0.84, 1.29]$ (`prg_0007`, `prg_0010`)
+     - **Square-Root Inverse Frequency (`sqrt_inv`):** $w = [0.71, 1.43, 0.83, 1.03]$ (`prg_0008`, `prg_0011`)
+     - **Mission-Prioritized (`prioritized`):** $w = [0.70, 1.50, 0.80, 2.20]$ (`prg_0009`, `prg_0012`)
+* **Ergebnisse & Sieger (194 Val-Episoden, 67.939 Frames):**
+  - **Definitiver Sieger für Deployment & Gating:** [`prg_0008_mt_sqrt_inv`](file:///home/mm/dev/il-visual-tactile/data/training/models/progress_heads/prg_0008_mt_sqrt_inv) mit **99,48% End-of-Run-Genauigkeit** (26/27 Rollouts, 167/167 Demos) und synchronem kontinuierlichem Progress $[0..1]$.
+  - **Bester Micro-Slip-Reflex-Detektor:** [`prg_0011_cls_sqrt_inv`](file:///home/mm/dev/il-visual-tactile/data/training/models/progress_heads/prg_0011_cls_sqrt_inv) mit **43,05% Recall auf kurzen menschlichen Rutschern** ($8,7\times$ Steigerung gegenüber Multi-Task-Baseline).
+* **Ergebnis-Dokumentation & Rerun-Tool:**
+  - Ausführlicher Bericht: [`investigations/progress_head_ablation/progress_head_ablation_and_outcome_analysis.md`](file:///home/mm/dev/il-visual-tactile/data/rollouts/analysis/investigations/progress_head_ablation/progress_head_ablation_and_outcome_analysis.md).
+  - Rerun-Visualisierung: `rerun data/outputs/rerun/test_demos_progress_ablation.rrd`.
+
 
 

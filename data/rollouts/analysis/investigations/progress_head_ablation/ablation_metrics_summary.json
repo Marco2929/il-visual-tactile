@@ -1,0 +1,92 @@
+{
+  "prg_0004_multitask": {
+    "epoch": 4,
+    "state_acc": 90.38254905135489,
+    "lift_recall": 89.15166086060546,
+    "slip_recall": 81.95859872611464,
+    "retry_recall": 84.65116279069768,
+    "demo_outcome_acc": 100.0,
+    "rollout_outcome_acc": 92.5925925925926,
+    "combined_outcome_acc": 98.96907216494846
+  },
+  "prg_0005_cls_only": {
+    "epoch": 2,
+    "state_acc": 90.68870604512873,
+    "lift_recall": 90.48133065109661,
+    "slip_recall": 75.23885350318471,
+    "retry_recall": 87.38205980066445,
+    "demo_outcome_acc": 100.0,
+    "rollout_outcome_acc": 85.18518518518519,
+    "combined_outcome_acc": 97.9381443298969
+  },
+  "prg_0006_reg_only": {
+    "epoch": 11,
+    "state_acc": 19.458632008124933,
+    "lift_recall": 0.0,
+    "slip_recall": 93.88535031847134,
+    "retry_recall": 4.578073089700997,
+    "demo_outcome_acc": 0.0,
+    "rollout_outcome_acc": 70.37037037037037,
+    "combined_outcome_acc": 9.793814432989691
+  },
+  "prg_0007_mt_inv_freq": {
+    "epoch": 13,
+    "state_acc": 91.49531197103283,
+    "lift_recall": 92.75305431529365,
+    "slip_recall": 78.37579617834395,
+    "retry_recall": 85.55481727574751,
+    "demo_outcome_acc": 100.0,
+    "rollout_outcome_acc": 88.88888888888889,
+    "combined_outcome_acc": 98.4536082474227
+  },
+  "prg_0008_mt_sqrt_inv": {
+    "epoch": 2,
+    "state_acc": 90.12496504217017,
+    "lift_recall": 90.62852656886315,
+    "slip_recall": 76.59235668789809,
+    "retry_recall": 86.83056478405315,
+    "demo_outcome_acc": 100.0,
+    "rollout_outcome_acc": 96.29629629629629,
+    "combined_outcome_acc": 99.48453608247422
+  },
+  "prg_0009_mt_prioritized": {
+    "epoch": 14,
+    "state_acc": 90.79762728329825,
+    "lift_recall": 93.27805308866101,
+    "slip_recall": 79.90445859872611,
+    "retry_recall": 84.72425249169436,
+    "demo_outcome_acc": 100.0,
+    "rollout_outcome_acc": 88.88888888888889,
+    "combined_outcome_acc": 98.4536082474227
+  },
+  "prg_0010_cls_inv_freq": {
+    "epoch": 1,
+    "state_acc": 89.23593223332695,
+    "lift_recall": 93.50375349590304,
+    "slip_recall": 74.37898089171975,
+    "retry_recall": 86.93687707641196,
+    "demo_outcome_acc": 100.0,
+    "rollout_outcome_acc": 88.88888888888889,
+    "combined_outcome_acc": 98.4536082474227
+  },
+  "prg_0011_cls_sqrt_inv": {
+    "epoch": 4,
+    "state_acc": 91.17296398239597,
+    "lift_recall": 91.55095432020019,
+    "slip_recall": 76.27388535031847,
+    "retry_recall": 88.85049833887044,
+    "demo_outcome_acc": 100.0,
+    "rollout_outcome_acc": 92.5925925925926,
+    "combined_outcome_acc": 98.96907216494846
+  },
+  "prg_0012_cls_prioritized": {
+    "epoch": 5,
+    "state_acc": 91.10820000294382,
+    "lift_recall": 94.72057308277317,
+    "slip_recall": 78.0891719745223,
+    "retry_recall": 85.55481727574751,
+    "demo_outcome_acc": 100.0,
+    "rollout_outcome_acc": 92.5925925925926,
+    "combined_outcome_acc": 98.96907216494846
+  }
+}

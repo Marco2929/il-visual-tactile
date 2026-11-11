@@ -1,0 +1,97 @@
+# Curated Checkpoints & Progress Heads for the Stage 3 & 4 Deployment Workbench.
+# You can add/edit entries here anytime (reload the UI tab to pick up changes).
+# All other trained runs under data/training/models/{baselines,ablation}/ are also
+# auto-discovered by the Workbench scanner.
+
+defaults:
+  rollout_root: data/rollouts/runs
+  progress_head: prg_0008_mt_sqrt_inv
+
+checkpoints:
+  - id: foil_rel_0112_e40
+    name: "Foil Lifting Relative (Baseline 0112 · Ep 40)"
+    mode: deploy_relative
+    run_dir: /ros2_ws/data/training/models/baselines/foil_lifting_relative-maniflow_multimodal_policy-0112_seed0
+    ckpt_file: epoch=0040-val_action_mse=0.022836
+    default_label: foil_lifting_relative_e40
+    inference_steps: 10
+    use_progress: true
+    progress_head: prg_0008_mt_sqrt_inv
+    description: "Haupt-Deploy-Kandidat (Relative EE + RTC, 20 Hz). Gut dokumentierte Rollout-Historie in runs/foil_lifting_relative_e40."
+
+  - id: foil_rel_0112_e70
+    name: "Foil Lifting Relative (Baseline 0112 · Ep 70)"
+    mode: deploy_relative
+    run_dir: /ros2_ws/data/training/models/baselines/foil_lifting_relative-maniflow_multimodal_policy-0112_seed0
+    ckpt_file: epoch=0070-val_action_mse=0.021276
+    default_label: foil_lifting_relative_e70
+    inference_steps: 10
+    use_progress: true
+    progress_head: prg_0008_mt_sqrt_inv
+    description: "Niedrigster val_action_mse (0.021276) im Baseline-0112-Relative-Run."
+
+  - id: foil_abs_0113_e40
+    name: "Foil Lifting Wrist Absolute (0113 · Ep 40)"
+    mode: deploy
+    run_dir: /ros2_ws/data/training/models/baselines/foil_lifting_wrist-maniflow_multimodal_policy-0113_seed0
+    ckpt_file: epoch=0040-val_action_mse=9.478029
+    default_label: foil_lifting_wrist_e40
+    inference_steps: 10
+    use_progress: true
+    progress_head: prg_0008_mt_sqrt_inv
+    description: "Standard-Absolute-Policy (deploy.py Default)."
+
+  - id: foil_abs_0014_e30
+    name: "Foil Lifting Wrist Absolute (0014 · Ep 30)"
+    mode: deploy
+    run_dir: /ros2_ws/data/training/models/baselines/foil_lifting_wrist-maniflow_multimodal_policy-0014_seed0
+    ckpt_file: epoch=0030-val_action_mse=0.023485
+    default_label: foil_lifting_wrist_0014_e30
+    inference_steps: 10
+    use_progress: true
+    progress_head: prg_0008_mt_sqrt_inv
+    description: "Absolute Policy mit niedrigem val_action_mse (0.023485)."
+
+  - id: abl_rel_height_delta_e70
+    name: "Ablation Relative · Wrist + Height Delta (0025 · Ep 70)"
+    mode: deploy_relative
+    run_dir: /ros2_ws/data/training/models/ablation/abl_rel_wrist_height_delta-ablation/abl_rel_wrist_height_delta-0025_rel_wrist_height_delta_seed0
+    ckpt_file: epoch=0070-val_action_mse=0.021362
+    default_label: abl_rel_height_delta_e70
+    inference_steps: 10
+    use_progress: true
+    progress_head: prg_0008_mt_sqrt_inv
+    description: "Relative Ablation mit Wrist RGB + dynamischem Height-Delta-Conditioning."
+
+  - id: abl_rel_height_abs_e70
+    name: "Ablation Relative · Wrist + Height Abs (0026 · Ep 70)"
+    mode: deploy_relative
+    run_dir: /ros2_ws/data/training/models/ablation/abl_rel_wrist_height_abs-ablation/abl_rel_wrist_height_abs-0026_rel_wrist_height_abs_seed0
+    ckpt_file: epoch=0070-val_action_mse=0.025793
+    default_label: abl_rel_height_abs_e70
+    inference_steps: 10
+    use_progress: true
+    progress_head: prg_0008_mt_sqrt_inv
+    description: "Relative Ablation mit Wrist RGB + absolutem Height-Conditioning."
+
+  - id: abl_abs_height_abs_e50
+    name: "Ablation Absolute · Wrist + Height Abs (0028 · Ep 50)"
+    mode: deploy
+    run_dir: /ros2_ws/data/training/models/ablation/abl_abs_wrist_height_abs-ablation/abl_abs_wrist_height_abs-0028_abs_wrist_height_abs_seed0
+    ckpt_file: epoch=0050-val_action_mse=0.015468
+    default_label: abl_abs_height_abs_e50
+    inference_steps: 10
+    use_progress: true
+    progress_head: prg_0008_mt_sqrt_inv
+    description: "Absolute Ablation mit niedrigstem Action-MSE (0.015468)."
+
+  - id: abl_rel_wrist_only_e70
+    name: "Ablation Relative · Wrist Only + StateHist (0023 · Ep 70)"
+    mode: deploy_relative
+    run_dir: /ros2_ws/data/training/models/ablation/abl_rel_wrist-ablation/abl_rel_wrist-0023_rel_wrist_only_statehist_seed0
+    ckpt_file: epoch=0070-val_action_mse=0.032226
+    default_label: abl_rel_wrist_only_e70
+    inference_steps: 10
+    use_progress: true
+    progress_head: prg_0008_mt_sqrt_inv
+    description: "Relative Wrist-Only-Ablation mit State-History."

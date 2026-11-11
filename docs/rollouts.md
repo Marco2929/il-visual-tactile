@@ -138,7 +138,27 @@ Alle Progress-Heads wurden mit dem stratifizierten 70/30-Split über 30 Epochen 
 
 ---
 
-## 4. Empfohlene Hardware-Rollout-Reihenfolge
+## 4. Empfohlene Hardware-Rollout-Reihenfolge & Tier-Einteilung
+
+### Übersicht: 2-Tier Matrix (Screening vs. Tiefen-Benchmark)
+
+| Checkpoint | Aktionsraum | Sensoren / Features | Tier | Testumfang | Primäre Forschungsfrage |
+| :--- | :--- | :--- | :---: | :---: | :--- |
+| **`0029_rel_wrist_height_delta_to4`** (Ep. 60) | Relativ (17D) | Wrist + $\Delta z$ ($T_o=4$, $150\,\text{ms}$) | **Tier 2** | $N=3$ (36 Runs) | Hauptkandidat / Offline-Sieger (Nahtfehler $8.1\,\text{mm}$) |
+| **`0025_rel_wrist_height_delta`** (Ep. 60) | Relativ (17D) | Wrist + $\Delta z$ ($T_o=2$, $50\,\text{ms}$) | **Tier 2** | $N=3$ (36 Runs) | Zeithistorie-Ablation ($T_o=2$ vs. $T_o=4$) |
+| **`0022_rel_wrist_pc_statehist`** (Ep. 50) | Relativ (17D) | Wrist + Top-PC | **Tier 2** | $N=3$ (36 Runs) | Top-Punktwolke vs. lokaler 1D-$\Delta z$ Distanzwert |
+| **`0015_abs_wrist_pc`** (Ep. 70) | Absolut (15D) | Wrist + Top-PC | **Tier 2** | $N=3$ (36 Runs) | Absolut-Baseline mit Führungsbefehl $a_t^{\text{cmd}}$ |
+| **`0023_rel_wrist_only_statehist`** (Ep. 70) | Relativ (17D) | Nur Wrist | **Tier 1** | $N=1$ (12 Runs) | Z-Drift ohne Höhenanker ($\Delta z$ / PC) |
+| **`0024_rel_wrist_front_statehist`** (Ep. 70) | Relativ (17D) | Wrist + Front | **Tier 1** | $N=1$ (12 Runs) | Frontkamera als 2D-Höhenanker für relative Aktionen |
+| **`0014_abs_wrist_pc`** (Ep. 30) | Absolut (15D) | Wrist + Top-PC | **Tier 1** | $N=1$ (12 Runs) | Folgepose $s_{t+1}$ vs. Soll-Kommando $a_t^{\text{cmd}}$ |
+| **`0016_abs_wrist_only`** (Ep. 60) | Absolut (15D) | Nur Wrist | **Tier 1** | $N=1$ (12 Runs) | Absolut ohne PC (Kollision / Z-Drift) |
+| **`0027_abs_wrist_height_delta`** (Ep. 60) | Absolut (15D) | Wrist + $\Delta z$ | **Tier 1** | $N=1$ (12 Runs) | Absolutes Gegenstück zu `0025` ($\Delta z$ in Absolut) |
+
+> Details zum Versuchsablauf und den 5 Testachsen siehe [`data/rollouts/analysis/eval.md`](file:///home/mm/dev/il-visual-tactile/data/rollouts/analysis/eval.md#L55-L100).
+
+---
+
+### Detail-Begründung der Prioritäten
 
 1. **Haupt-Lineup (Produktiv-Kandidat):**
    - **Policy:** `0029_rel_wrist_height_delta_to4` (Epoche 60, `8.13 mm` Nahtfehler)

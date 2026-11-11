@@ -388,8 +388,22 @@ Deploy with progress monitoring / threshold:
 ```bash
 python third_party/ManiFlow_Policy/ManiFlow/deploy.py \
   --use-progress \
-  --progress-threshold 0.90
+  --progress-head data/training/models/progress_heads/prg_0008_mt_sqrt_inv/best_progress_head.pt \
+  --progress-threshold 0.80
 ```
+
+#### 5. Progress Head Ablations & Recommended Champion
+
+A 9-model ablation study evaluated architectures and loss weighting schemes on 194 validation episodes (67,939 frames):
+- **Architekturen:** Multi-Task (`mt`, Regression + Grasp-State), Classification-Only (`cls`, 4 Grasp-States), Regression-Only (`reg`, Progress $[0..1]$).
+- **Class Weightings:** Baseline (ungewichtet), Inverse Frequency (`inv_freq`), Square-Root Inverse Frequency (`sqrt_inv`), Mission-Prioritized (`prioritized`).
+- **Definitiver Sieger für Deployment:** [`prg_0008_mt_sqrt_inv`](data/training/models/progress_heads/prg_0008_mt_sqrt_inv/best_progress_head.pt) mit **99,48% End-of-Run-Genauigkeit** (26/27 Rollouts, 167/167 Demos) und synchronem kontinuierlichem Fortschritt $[0..1]$.
+- **Spezialist für schnellen Micro-Slip-Reflex:** [`prg_0011_cls_sqrt_inv`](data/training/models/progress_heads/prg_0011_cls_sqrt_inv/best_progress_head.pt) mit 43,05% Recall auf kurzen menschlichen Rutschern ($8,7\times$ Steigerung).
+- **Rerun-Visualisierung (sauber getrennte 4-Panel Zeitreihen):**
+  ```bash
+  rerun data/outputs/rerun/test_demos_progress_ablation.rrd
+  ```
+  *Details siehe [`docs/experiments.md`](docs/experiments.md#experiment-6-progress-head-architektur--class-weighting-ablation-prg_0004prg_0012) und den [Untersuchungsbericht](data/rollouts/analysis/investigations/progress_head_ablation/progress_head_ablation_and_outcome_analysis.md).*
 
 
 

@@ -345,6 +345,7 @@ INDEX_HTML = """<!DOCTYPE html>
     </div>
   </header>
 
+  <div id="failure-alert-container"></div>
   <div id="failover-alert-container"></div>
 
   <h2>GPU Workers</h2>
@@ -429,6 +430,24 @@ async function refresh() {
       db.textContent = 'Daemon Stopped';
     }
 
+    // Failure Alert Banner
+    const failureContainer = document.getElementById('failure-alert-container');
+    const failedJobs = (data.jobs || []).filter(j => (j.status || '').toLowerCase() === 'failed');
+    if (failedJobs.length > 0) {
+      failureContainer.innerHTML = `
+        <div style="background:rgba(248,81,73,0.15); border:1px solid rgba(248,81,73,0.5); border-radius:8px; padding:12px 16px; margin-bottom:18px; color:#f85149; display:flex; align-items:center; justify-content:space-between;">
+          <div>
+            <strong>🚨 Auto Failure Alert:</strong> ${failedJobs.map(j => {
+              return `Job <code>${j.id}</code> FAILED on <strong>${j.worker || '-'}</strong>. Log: <code>${j.log_file ? j.log_file.split('/').pop() : '-'}</code>`;
+            }).join(' | ')}
+          </div>
+          <span class="badge badge-red">FAILURE DETECTED</span>
+        </div>
+      `;
+    } else {
+      failureContainer.innerHTML = '';
+    }
+
     // Failover Alert Banner
     const fac = document.getElementById('failover-alert-container');
     const discKeys = Object.keys(data.disconnected_workers || {});
@@ -441,7 +460,10 @@ async function refresh() {
               return `Worker <strong>${k}</strong> disconnected mid-process during job <code>${d.job_id || '-'}</code>. Re-routed to healthy worker; auto-recovery will trigger when back online.`;
             }).join(' | ')}
           </div>
-          <span class="badge badge-yellow">AUTO-RECOVERY ARMED</span>
+          <div style="display:flex; align-items:center; gap:10px;">
+            <button onclick="dismissFailoverAlert()" style="background:rgba(210,153,34,0.25); border:1px solid #e3b341; color:#e3b341; padding:4px 10px; border-radius:4px; cursor:pointer; font-size:12px; font-weight:600;">Dismiss ✕</button>
+            <span class="badge badge-yellow">AUTO-RECOVERY ARMED</span>
+          </div>
         </div>
       `;
     } else {
@@ -575,6 +597,15 @@ async function refresh() {
   }
 }
 
+async function dismissFailoverAlert() {
+  try {
+    await fetch('/api/dismiss_failover', { method: 'POST' });
+    await refresh();
+  } catch (err) {
+    console.error('Failed to dismiss failover alert:', err);
+  }
+}
+
 refresh();
 setInterval(refresh, 3000);
 </script>
@@ -587,6 +618,24 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         # Quiet standard request logging
         pass
+
+    def do_POST(self) -> None:
+        if self.path == "/api/dismiss_failover":
+            with _STATE_LOCK:
+                cfg = load_config(_CONFIG_PATH)
+                cfg["disconnected_workers"] = {}
+                save_config(cfg, _CONFIG_PATH)
+                global _CACHED_STATE
+                _CACHED_STATE = collect_state(_CONFIG_PATH)
+            body = b'{"status": "ok"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_response(404)
+            self.end_headers()
 
     def do_GET(self) -> None:
         if self.path.startswith("/api/status"):

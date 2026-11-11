@@ -10,6 +10,7 @@ datasets, logs, and checkpoints via `rsync`.
 
 import argparse
 import datetime as dt
+import fcntl
 import json
 import os
 import re
@@ -310,6 +311,288 @@ def run_postflight_eval(job: Dict[str, Any], settings: Dict[str, Any], log_f: Op
     else:
         subprocess.run(cmd)
     return load_eval_summary(job, settings)
+
+
+def cleanup_old_logs(
+    cfg: Dict[str, Any],
+    dry_run: bool = False,
+    max_age_days: Optional[float] = None,
+    max_files: Optional[int] = None,
+) -> List[Path]:
+    """Clean up old log files from log_dir based on retention policy.
+
+    Retention policy settings in config:
+      - log_retention_days (float, default: 3.0): delete logs older than this
+      - max_log_files (int, default: 20): keep at most this many newest log files
+
+    Protected files that are never deleted:
+      - daemon.pid, dispatcher.log, web_dashboard.log, auto_queue.log
+      - Any log_file belonging to an actively 'running' job
+    """
+    settings = cfg.get("settings", {})
+    log_dir = Path(settings.get("log_dir", "/tmp"))
+    if not log_dir.is_dir():
+        return []
+
+    retention_days = float(max_age_days if max_age_days is not None else settings.get("log_retention_days", 3.0))
+    keep_max = int(max_files if max_files is not None else settings.get("max_log_files", 20))
+
+    protected_names = {"daemon.pid", "dispatcher.log", "web_dashboard.log", "auto_queue.log"}
+    for j in cfg.get("jobs", []):
+        if j.get("status") == "running" and j.get("log_file"):
+            protected_names.add(Path(j["log_file"]).name)
+
+    log_candidates = []
+    now = time.time()
+    cutoff_time = now - (retention_days * 86400.0)
+
+    for p in log_dir.glob("*.log"):
+        if p.name in protected_names or not p.is_file():
+            continue
+        try:
+            mtime = p.stat().st_mtime
+            size_b = p.stat().st_size
+            log_candidates.append((p, mtime, size_b))
+        except OSError:
+            continue
+
+    deleted: List[Path] = []
+    remaining = []
+    for p, mtime, size_b in log_candidates:
+        if mtime < cutoff_time:
+            deleted.append(p)
+            if not dry_run:
+                try:
+                    p.unlink()
+                except OSError as e:
+                    print(f"[{now_str()}] [CLEANUP] Failed to delete {p.name}: {e}")
+        else:
+            remaining.append((p, mtime, size_b))
+
+    if len(remaining) > keep_max:
+        remaining.sort(key=lambda x: x[1])
+        excess_count = len(remaining) - keep_max
+        for p, mtime, size_b in remaining[:excess_count]:
+            deleted.append(p)
+            if not dry_run:
+                try:
+                    p.unlink()
+                except OSError as e:
+                    print(f"[{now_str()}] [CLEANUP] Failed to delete {p.name}: {e}")
+
+    if deleted:
+        mode_str = "[DRY-RUN] Would delete" if dry_run else "Deleted"
+        print(f"[{now_str()}] [CLEANUP] {mode_str} {len(deleted)} old log file(s) from {log_dir} (retention: {retention_days}d, max_files: {keep_max}).")
+    return deleted
+
+
+def archive_and_clean_history(
+    cfg: Dict[str, Any],
+    cfg_path: Path,
+    history_path: Optional[Path] = None,
+    dry_run: bool = False,
+) -> Tuple[List[str], List[str]]:
+    """Archive old completed/failed jobs from active queue to history and prune stale history.
+
+    Settings in gpu_queue.yaml:
+      - history_file (str): Path to gpu_queue_history.yaml (default: same dir as cfg_path)
+      - history_archive_after_days (float, default: 2.0): Move completed/failed jobs older than N days
+      - max_completed_in_queue (int, default: 5): Max completed jobs to display in active queue
+      - history_retention_days (float, default: 30.0): Prune history entries older than N days
+      - max_history_entries (int, default: 100): Max total entries to retain in history file
+    """
+    settings = cfg.get("settings", {})
+    if history_path is None:
+        hist_setting = settings.get("history_file")
+        history_path = Path(hist_setting) if hist_setting else cfg_path.parent / "gpu_queue_history.yaml"
+
+    archive_after_days = float(settings.get("history_archive_after_days", 2.0))
+    max_completed_in_queue = int(settings.get("max_completed_in_queue", 5))
+    history_retention_days = float(settings.get("history_retention_days", 30.0))
+    max_history_entries = int(settings.get("max_history_entries", 100))
+
+    jobs = cfg.get("jobs", [])
+    now = dt.datetime.now()
+
+    def parse_dt(s: Optional[str]) -> Optional[dt.datetime]:
+        if not s:
+            return None
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y%m%d_%H%M%S", "%Y-%m-%dT%H:%M:%S"):
+            try:
+                return dt.datetime.strptime(s.split(".")[0], fmt)
+            except ValueError:
+                continue
+        return None
+
+    # 1. Select completed/failed jobs eligible for archiving
+    completed_jobs = []
+    for j in jobs:
+        st = j.get("status")
+        if st in ("completed", "failed"):
+            f_dt = parse_dt(j.get("finished_at") or j.get("started_at"))
+            completed_jobs.append((j, f_dt))
+
+    to_archive = set()
+    # Age-based archiving
+    for j, f_dt in completed_jobs:
+        if f_dt and (now - f_dt).total_seconds() > (archive_after_days * 86400.0):
+            to_archive.add(j["id"])
+
+    # Capacity-based archiving (keep newest max_completed_in_queue in active queue)
+    unarchived_completed = [cj for cj in completed_jobs if cj[0]["id"] not in to_archive]
+    if len(unarchived_completed) > max_completed_in_queue:
+        unarchived_completed.sort(key=lambda x: x[1] if x[1] else dt.datetime.min)
+        excess = len(unarchived_completed) - max_completed_in_queue
+        for j, _ in unarchived_completed[:excess]:
+            to_archive.add(j["id"])
+
+    archived_ids: List[str] = []
+    pruned_history_ids: List[str] = []
+
+    if to_archive and not dry_run:
+        hist_cfg = load_config(history_path) if history_path.exists() else {"jobs": []}
+        hist_jobs = hist_cfg.setdefault("jobs", [])
+        existing_hist_ids = {hj["id"] for hj in hist_jobs if "id" in hj}
+
+        new_active_jobs = []
+        for j in jobs:
+            if j.get("id") in to_archive:
+                archived_ids.append(j["id"])
+                if j["id"] not in existing_hist_ids:
+                    hist_jobs.append(j)
+                    existing_hist_ids.add(j["id"])
+            else:
+                new_active_jobs.append(j)
+
+        cfg["jobs"] = new_active_jobs
+        save_config(cfg, cfg_path)
+
+        # 2. Prune old history entries
+        cutoff_dt = now - dt.timedelta(days=history_retention_days)
+        retained_hist = []
+        for hj in hist_jobs:
+            h_dt = parse_dt(hj.get("finished_at") or hj.get("started_at"))
+            if h_dt and h_dt < cutoff_dt:
+                pruned_history_ids.append(hj["id"])
+            else:
+                retained_hist.append(hj)
+
+        if len(retained_hist) > max_history_entries:
+            retained_hist.sort(key=lambda x: parse_dt(x.get("finished_at") or x.get("started_at")) or dt.datetime.min)
+            excess_h = len(retained_hist) - max_history_entries
+            for hj in retained_hist[:excess_h]:
+                pruned_history_ids.append(hj["id"])
+            retained_hist = retained_hist[excess_h:]
+
+        hist_cfg["jobs"] = retained_hist
+        save_config(hist_cfg, history_path)
+        print(f"[{now_str()}] [HISTORY] Archived {len(archived_ids)} completed job(s) ({', '.join(archived_ids)}) to {history_path.name}. Pruned {len(pruned_history_ids)} stale entries.")
+
+    elif to_archive and dry_run:
+        archived_ids = list(to_archive)
+        print(f"[{now_str()}] [HISTORY-DRY-RUN] Would archive {len(archived_ids)} job(s): {archived_ids}")
+
+    return archived_ids, pruned_history_ids
+
+
+def send_failure_alert(
+    job_id: str,
+    worker_name: str,
+    exit_code: int,
+    log_path: Optional[Path],
+    settings: Dict[str, Any],
+    reason: Optional[str] = None,
+) -> None:
+    """Dispatch automated failure alert via desktop notification, webhook, and master alert banner."""
+    now = now_str()
+    error_summary = reason or f"Process exited with code {exit_code}"
+    if log_path and log_path.is_file():
+        try:
+            lines = [l.strip() for l in log_path.read_text(encoding="utf-8", errors="ignore").splitlines() if l.strip()]
+            error_lines = [l for l in lines if any(w in l.lower() for w in ("error", "exception", "traceback", "cuda out of memory", "oom", "fail"))]
+            if error_lines:
+                error_summary = error_lines[-1]
+            elif lines:
+                error_summary = lines[-1]
+        except Exception:
+            pass
+
+    # 1. Terminal / Master Log Alert Banner
+    alert_banner = (
+        f"\n\a{'='*80}\n"
+        f" [🚨 AUTO FAILURE ALERT] Training Job '{job_id}' FAILED!\n"
+        f"   Worker:    {worker_name}\n"
+        f"   Exit Code: {exit_code}\n"
+        f"   Time:      {now}\n"
+        f"   Error:     {error_summary}\n"
+        f"   Log File:  {log_path}\n"
+        f"{'='*80}\n"
+    )
+    print(alert_banner)
+    sys.stdout.flush()
+
+    # 2. Desktop Notification via notify-send (if enabled, default: true)
+    if settings.get("failure_alert_desktop", True):
+        for disp in (os.environ.get("DISPLAY"), ":1", ":0"):
+            if not disp:
+                continue
+            try:
+                env = os.environ.copy()
+                env["DISPLAY"] = disp
+                log_name = log_path.name if log_path else "-"
+                subprocess.run(
+                    [
+                        "notify-send",
+                        "-u", "critical",
+                        "-t", "30000",
+                        "-a", "GPU Queue",
+                        f"🚨 Training Job FAILED: {job_id}",
+                        f"Worker: {worker_name} (Code {exit_code})\n{error_summary}\nLog: {log_name}",
+                    ],
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                )
+                break
+            except Exception:
+                pass
+
+    # 3. Webhook (Slack / Discord / Teams) if configured
+    webhook_url = settings.get("failure_alert_webhook")
+    if webhook_url:
+        try:
+            import urllib.request
+            payload = json.dumps({
+                "text": (
+                    f"🚨 *GPU Queue Failure Alert*\n"
+                    f"*Job:* `{job_id}`\n"
+                    f"*Worker:* `{worker_name}` (Exit Code `{exit_code}`)\n"
+                    f"*Error:* `{error_summary}`\n"
+                    f"*Time:* {now}"
+                )
+            }).encode("utf-8")
+            req = urllib.request.Request(webhook_url, data=payload, headers={"Content-Type": "application/json"})
+            urllib.request.urlopen(req, timeout=10)
+            print(f"[{now}] [ALERT] Webhook notification dispatched to {webhook_url[:35]}...")
+        except Exception as e:
+            print(f"[{now}] [ALERT] Failed to send webhook alert: {e}")
+
+    # 4. Custom alert command if configured
+    alert_cmd = settings.get("failure_alert_cmd")
+    if alert_cmd:
+        try:
+            fmt_cmd = alert_cmd.format(
+                job_id=job_id,
+                worker=worker_name,
+                exit_code=exit_code,
+                error=error_summary,
+                log=str(log_path or ""),
+            )
+            subprocess.Popen(fmt_cmd, shell=True)
+            print(f"[{now}] [ALERT] Custom alert command triggered.")
+        except Exception as e:
+            print(f"[{now}] [ALERT] Failed to execute custom alert command: {e}")
 
 
 def job_exp_and_rel_dir(job: Dict[str, Any]) -> Tuple[str, str]:
@@ -771,6 +1054,8 @@ def launch_job_process(
         epochs = job.get("epochs", 30)
         batch_size = job.get("batch_size", 128)
         lr = job.get("lr", 1e-3)
+        if w_cfg.get("no_in_memory", False) and "--no_in_memory" not in extra_args and "--in_memory" not in extra_args:
+            extra_args = f"{extra_args} --no_in_memory"
         train_shell = (
             f"set -e; "
             f"rm -rf '{run_dir}'; "
@@ -1033,6 +1318,16 @@ def cmd_run(args: argparse.Namespace) -> None:
     poll_sec = int(cfg["settings"].get("poll_interval_sec", 30))
     log_dir = Path(cfg["settings"]["log_dir"])
     log_dir.mkdir(parents=True, exist_ok=True)
+
+    # Process flock to strictly guarantee singleton dispatcher
+    lock_file = log_dir / "dispatcher.lock"
+    lock_fd = open(lock_file, "w")
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, OSError):
+        print(f"[{now_str()}] [LOCKED] Another dispatcher daemon is already running. Exiting.")
+        sys.exit(0)
+
     pid_file = log_dir / "daemon.pid"
     pid_file.write_text(str(os.getpid()))
 
@@ -1050,11 +1345,23 @@ def cmd_run(args: argparse.Namespace) -> None:
             if w_cfg.get("type") == "docker":
                 res = subprocess.run(["docker", "exec", w_cfg["target"], "pgrep", "-f", f"python.*{j['id']}"], capture_output=True)
                 if res.returncode == 0:
+                    if w_name in active:
+                        print(f"[{now_str()}] Worker {w_name} already has an active job ({active[w_name][0]}). Skipping re-adopt of {j['id']}.")
+                        continue
                     print(f"[{now_str()}] Job {j['id']} is actively running in docker container {w_cfg['target']}. Monitoring...")
                     # Re-adopt into active tracking so completion is caught!
                     log_p = Path(j.get("log_file", log_dir / f"{j['id']}.log"))
                     log_f = open(log_p, "a", encoding="utf-8")
-                    attach_proc = subprocess.Popen(["docker", "exec", w_cfg["target"], "bash", "-c", f"while pgrep -f 'python.*{j['id']}' >/dev/null 2>&1; do sleep 3; done"], stdout=log_f, stderr=log_f)
+                    attach_proc = subprocess.Popen(["docker", "exec", w_cfg["target"], "bash", "-c", f"while pgrep -f '[p]ython.*{j['id']}' >/dev/null 2>&1; do sleep 3; done"], stdout=log_f, stderr=log_f)
+                    active[w_name] = (j["id"], attach_proc, log_f, log_p)
+                    continue
+            elif w_cfg.get("type") == "ssh":
+                res = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", w_cfg["target"], f"pgrep -f 'python.*{j['id']}'"], capture_output=True)
+                if res.returncode == 0:
+                    print(f"[{now_str()}] Job {j['id']} is actively running on remote {w_cfg['target']}. Monitoring...")
+                    log_p = Path(j.get("log_file", log_dir / f"{j['id']}.log"))
+                    log_f = open(log_p, "a", encoding="utf-8")
+                    attach_proc = subprocess.Popen(["ssh", "-o", "BatchMode=yes", w_cfg["target"], f"while pgrep -f '[p]ython.*{j['id']}' >/dev/null 2>&1; do sleep 3; done"], stdout=log_f, stderr=log_f)
                     active[w_name] = (j["id"], attach_proc, log_f, log_p)
                     continue
             j["status"] = "pending"
@@ -1068,6 +1375,8 @@ def cmd_run(args: argparse.Namespace) -> None:
     print(f"[{now_str()}] Starting Always-On Multi-GPU Queue Dispatcher (PID={os.getpid()}, poll={poll_sec}s)...")
     sys.stdout.flush()
 
+    last_cleanup_time = 0.0
+
     try:
         while True:
             cfg = load_config(cfg_path)
@@ -1075,6 +1384,20 @@ def cmd_run(args: argparse.Namespace) -> None:
             jobs = cfg.get("jobs", [])
             workers = cfg.get("workers", {})
             changed = False
+
+            # 0. Periodic log and history cleanup based on retention policy
+            now_t = time.time()
+            cleanup_interval = float(settings.get("log_cleanup_interval_sec", 1800))
+            if now_t - last_cleanup_time > cleanup_interval:
+                last_cleanup_time = now_t
+                try:
+                    cleanup_old_logs(cfg)
+                except Exception as e:
+                    print(f"[{now_str()}] [CLEANUP] Error during periodic log cleanup: {e}")
+                try:
+                    archive_and_clean_history(cfg, cfg_path)
+                except Exception as e:
+                    print(f"[{now_str()}] [HISTORY] Error during periodic history cleanup: {e}")
 
             # 1. Check active jobs for completion or worker disconnection
             for w_name, (job_id, proc, log_f, log_path) in list(active.items()):
@@ -1127,8 +1450,18 @@ def cmd_run(args: argparse.Namespace) -> None:
                     del active[w_name]
 
                     if job_obj is not None:
+                        if not ok:
+                            _, rel_dir = job_exp_and_rel_dir(job_obj)
+                            out_dir = Path(settings.get("local_outputs_dir", "data/outputs")) / rel_dir
+                            if (out_dir / "eval_summary.json").exists():
+                                print(f"[{now_str()}] [DONE-OVERRIDE] {job_id} exited with {ret} but eval_summary.json exists. Marking COMPLETED.")
+                                ok = True
                         job_obj["status"] = "completed" if ok else "failed"
                         job_obj["finished_at"] = now_str()
+                        if not ok:
+                            job_obj["exit_code"] = ret
+                            job_obj["failed_at"] = now_str()
+                            send_failure_alert(job_id, w_name, ret, log_path, settings)
                         changed = True
                     print(f"[{now_str()}] [DONE] {job_id} on {w_name} -> {'COMPLETED' if ok else 'FAILED'}")
                     sys.stdout.flush()
@@ -1137,7 +1470,11 @@ def cmd_run(args: argparse.Namespace) -> None:
             disc_workers = cfg.get("disconnected_workers", {})
             for disc_name, disc_meta in list(disc_workers.items()):
                 w_cfg = workers.get(disc_name)
+                # Auto-prune stale entry if worker was disabled or removed
                 if not w_cfg or not w_cfg.get("enabled", True):
+                    print(f"[{now_str()}] [RECONNECT-PRUNE] Worker '{disc_name}' is disabled or unconfigured. Pruning stale disconnected_workers entry.")
+                    disc_workers.pop(disc_name, None)
+                    changed = True
                     continue
                 gpu_chk = query_worker_gpu(disc_name, w_cfg)
                 if gpu_chk.get("online"):
@@ -1218,6 +1555,8 @@ def cmd_run(args: argparse.Namespace) -> None:
                         next_job["status"] = "failed"
                         next_job["worker"] = best_w_name
                         next_job["log_file"] = str(log_path)
+                        next_job["failed_at"] = now_str()
+                        send_failure_alert(next_job["id"], best_w_name, -1, log_path, settings, reason="Preflight failed")
                     save_config(cfg, cfg_path)
                     print(f"[{now_str()}] [ERROR] Preflight failed for {next_job['id']} on {best_w_name}")
                     available_workers = [w for w in available_workers if w[0] != best_w_name]
@@ -1280,6 +1619,50 @@ def cmd_stop_daemon(args: argparse.Namespace) -> None:
         print("Daemon process was already stopped.")
     finally:
         pid_file.unlink(missing_ok=True)
+
+
+def cmd_clean_logs(args: argparse.Namespace) -> None:
+    cfg = load_config(args.config)
+    deleted = cleanup_old_logs(
+        cfg,
+        dry_run=args.dry_run,
+        max_age_days=args.days,
+        max_files=args.max_files,
+    )
+    if not deleted:
+        print(f"[{now_str()}] No old log files needed cleanup.")
+    else:
+        for p in deleted:
+            print(f"  - {p.name}")
+
+
+def cmd_clean_history(args: argparse.Namespace) -> None:
+    cfg = load_config(args.config)
+    archived, pruned = archive_and_clean_history(
+        cfg,
+        cfg_path=args.config,
+        dry_run=args.dry_run,
+    )
+    if not archived and not pruned:
+        print(f"[{now_str()}] No completed jobs needed archiving, and history is within retention limits.")
+    else:
+        mode_str = "Would archive" if args.dry_run else "Archived"
+        print(f"[{now_str()}] {mode_str} {len(archived)} job(s) from queue to history. Pruned {len(pruned)} stale history entries.")
+
+
+def cmd_test_alert(args: argparse.Namespace) -> None:
+    cfg = load_config(args.config)
+    settings = cfg.get("settings", {})
+    print(f"[{now_str()}] Triggering test failure alert...")
+    send_failure_alert(
+        job_id="test_alert_0000",
+        worker_name="Monty5 (Local)",
+        exit_code=1,
+        log_path=None,
+        settings=settings,
+        reason="Manual test alert triggered via 'gpu_queue.py test-alert'",
+    )
+    print(f"[{now_str()}] Test alert dispatched successfully.")
 
 
 def cmd_reset(args: argparse.Namespace) -> None:
@@ -1383,6 +1766,15 @@ def main() -> None:
     sub.add_parser("run", help="Run dispatcher loop in foreground")
     sub.add_parser("start-daemon", help="Start dispatcher loop in background")
     sub.add_parser("stop-daemon", help="Stop background dispatcher loop")
+    p_clean = sub.add_parser("clean-logs", help="Clean old queue log files based on retention policy")
+    p_clean.add_argument("--days", type=float, default=None, help="Retention days (default from config, e.g. 3.0)")
+    p_clean.add_argument("--max-files", type=int, default=None, help="Max log files to keep (default from config, e.g. 20)")
+    p_clean.add_argument("--dry-run", action="store_true", help="Print files that would be deleted without removing them")
+
+    p_clean_hist = sub.add_parser("clean-history", help="Archive completed jobs from queue to history and prune stale history entries")
+    p_clean_hist.add_argument("--dry-run", action="store_true", help="Print jobs that would be archived without modifying files")
+
+    sub.add_parser("test-alert", help="Dispatch a test failure alert (desktop notification, terminal banner, webhook)")
 
     p_reset = sub.add_parser("reset", help="Reset a job (or 'all') back to pending")
     p_reset.add_argument("job_id", help="Job ID or 'all'")
@@ -1420,6 +1812,12 @@ def main() -> None:
         cmd_start_daemon(args)
     elif args.cmd == "stop-daemon":
         cmd_stop_daemon(args)
+    elif args.cmd == "clean-logs":
+        cmd_clean_logs(args)
+    elif args.cmd == "clean-history":
+        cmd_clean_history(args)
+    elif args.cmd == "test-alert":
+        cmd_test_alert(args)
     elif args.cmd == "reset":
         cmd_reset(args)
     elif args.cmd == "add":

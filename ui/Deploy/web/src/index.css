@@ -1,0 +1,14 @@
+@import "tailwindcss";
+
+@layer base {
+  body {
+    background: radial-gradient(circle at 18% 0%, #16223b 0%, #0b1120 55%);
+    min-height: 100vh;
+    font-family: "Inter", "Noto Sans", "DejaVu Sans", system-ui, -apple-system, sans-serif;
+  }
+}
+
+.tabular-mono {
+  font-family: "JetBrains Mono", "DejaVu Sans Mono", ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+}

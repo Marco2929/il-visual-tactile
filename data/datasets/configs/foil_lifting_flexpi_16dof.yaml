@@ -1,0 +1,99 @@
+# Config for Flex-pi training on UR10e + Tesollo DG-5F
+# 16-DOF Hand (no spread/abduction joints on fingers 2-5) + 7D EEF = 23D Action/State
+# LeRobot v2.1 format for native Flex-pi RobotVideoDataset consumption.
+meta:
+  name: "foil_lifting_flexpi_16dof"
+  task: "Pinch the foil and lift it"
+  cell: "bosch"
+  pc: "monty5-pc"
+  task_id: 0
+  robot_id: 10
+  fps: 20
+
+# ─── Kinematics ───────────────────────────────────
+kinematics:
+  urdf_path: "/ros2_ws/src/moveit_ur_hand_config/urdf/tesollo_hand_ur10e_flange_workcell.urdf"
+  end_link: "tool0"
+
+# ─── Cache Sources ─────────────────────────────────
+cache:
+  base_dirs:
+    # ── New folien_* collections (357 episodes, all success) ──
+    - dir: "folien_oben_a_saeule"       # 53 episodes
+    - dir: "folien_oben_b_saeule"       # 55
+    - dir: "folien_oben_heckleuchte"    # 24
+    - dir: "folien_mitte_a_saeule"      # 42
+    - dir: "folien_mitte_b_saeule"      # 41
+    - dir: "folien_mitte_heckleuchte"   # 20
+    - dir: "folien_unten_a_sauele"      # 53
+    - dir: "folien_unten_b_sauele"      # 47
+    - dir: "folien_unten_heckleuchte"   # 23
+  front_rgb: true
+  front_depth: false
+  wrist_rgb: true
+  front_pc: false
+  wrist_pc: false
+
+# ─── Episode Limits ───────────────────────────────
+episodes:
+  max_episodes: null
+  require_success: true
+  default_fraction: null
+  subsample_seed: 0
+
+# ─── Point Cloud Configuration ────────────────────
+point_cloud:
+  mode: "none"
+
+# ─── RGB Preprocessing ────────────────────────────
+# DINOv3 ViT-S/16: resolutions divisible by 16
+# wrist 480x640 -> 192x256
+# front 360x640 -> 192x320
+rgb:
+  enabled: true
+  resolution: [192, 256]    # wrist default
+  center_crop: true
+  interpolation: "area"
+  encoder_downsample_ratio: 16
+  front_rgb:
+    resolution: [192, 320]
+
+depth:
+  enabled: false
+
+# ─── Proprioception (23D: 7D EEF + 16D Hand) ─────
+proprioception:
+  state_components:
+    - type: "ee_pose"
+      joints: "arm"
+    - type: "hand"
+  hand:
+    hardware: "tesollo"
+    pinch: false
+    exclude_spread: true  # 16 DOF: thumb (4) + flexion/extension for fingers 2-5 (3 each)
+    force:
+      enabled: false
+
+# ─── Actions (23D recorded command) ───────────────
+actions:
+  type: "recorded"
+
+# ─── Progress Signal (Disabled for Flex-pi) ──────
+progress:
+  enabled: false
+
+# ─── Post-Processing Hooks ────────────────────────
+post_processing:
+  repeat_final_state:
+    enabled: false
+
+# ─── Output ───────────────────────────────────────
+output:
+  format: "lerobot"
+  lerobot_version: "v2.1"   # Generates LeRobot v2.1 structure required by Flex-pi
+  lerobot_repo_id: "Marco2929/foil_lifting_flexpi_16dof"
+  zarr_path: "foil_lifting_flexpi_16dof.zarr"
+  compression: "zstd"
+  chunk_size: 100
+  image_keys: ["wrist_rgb", "front_rgb"]
+  push_to_server: false

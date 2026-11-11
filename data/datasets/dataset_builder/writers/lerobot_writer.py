@@ -16,6 +16,26 @@ from metadata import (
 )
 
 
+def _write_mp4_pyav(frames: np.ndarray, path: Path, fps: int) -> None:
+    """Encode (N, H, W, 3) uint8 RGB frames to H.264 MP4 with all keyframes (GOP=1)."""
+    import av
+    path.parent.mkdir(parents=True, exist_ok=True)
+    container = av.open(str(path), mode="w")
+    stream = container.add_stream("h264", rate=int(fps))
+    stream.width = int(frames.shape[2])
+    stream.height = int(frames.shape[1])
+    stream.pix_fmt = "yuv420p"
+    # Constant Rate Factor 22 and GOP 1 (all keyframes for fast random access)
+    stream.options = {"crf": "22", "g": "1"}
+    for frame in frames:
+        vf = av.VideoFrame.from_ndarray(frame, format="rgb24")
+        for packet in stream.encode(vf):
+            container.mux(packet)
+    for packet in stream.encode():
+        container.mux(packet)
+    container.close()
+
+
 class LeRobotWriter:
     """Write dataset in LeRobot format iteratively to avoid memory overflow."""
 
@@ -27,9 +47,20 @@ class LeRobotWriter:
         self.fps = config.fps
         self.task = config.task
 
+        # Version switch: defaults to "3.0" for backwards compatibility
+        raw_version = str(config.output_config.get("lerobot_version", "3.0")).strip().lower().lstrip("v")
+        self.is_v21 = raw_version in ("2.1", "2.0", "2")
+        self.lerobot_version = "v2.1" if self.is_v21 else "v3.0"
+
         self.existing_episodes = 0
         self.existing_frames = 0
         self.dataset = None
+
+        # State for v2.1 writer
+        self._v21_episodes = []
+        self._v21_episodes_stats = []
+        self._features = None
+        self._sample_keys = set()
 
         # Rows for meta/prehensio/episodes.jsonl, collected during the build
         # and written once in finalize(). Buffered rather than appended
@@ -58,11 +89,21 @@ class LeRobotWriter:
 
         if append and os.path.exists(self.local_dir):
             self._load_existing_metadata()
-            cprint(f"📎 LeRobot append mode: {self.existing_episodes} existing episodes", "cyan")
-            self.dataset = LeRobotDataset.resume(
-                repo_id=self.repo_id,
-                root=self.local_dir
-            )
+            cprint(f"📎 LeRobot ({self.lerobot_version}) append mode: {self.existing_episodes} existing episodes", "cyan")
+            if not self.is_v21:
+                self.dataset = LeRobotDataset.resume(
+                    repo_id=self.repo_id,
+                    root=self.local_dir
+                )
+            else:
+                ep_path = Path(self.local_dir) / "meta" / "episodes.jsonl"
+                if ep_path.exists():
+                    with open(ep_path, "r") as f:
+                        self._v21_episodes = [json.loads(line) for line in f if line.strip()]
+                stats_path = Path(self.local_dir) / "meta" / "episodes_stats.jsonl"
+                if stats_path.exists():
+                    with open(stats_path, "r") as f:
+                        self._v21_episodes_stats = [json.loads(line) for line in f if line.strip()]
 
     def _load_existing_metadata(self):
         """Load existing dataset metadata for append."""
@@ -84,7 +125,9 @@ class LeRobotWriter:
                 standalone, in which case only the viewer's mandatory
                 fields get written.
         """
-        
+        if self.is_v21:
+            return self._append_episode_v21(episode_data, episode_ref)
+
         # Initialize the dataset on the very first call if not started in append mode
         if self.dataset is None:
             cache_dir = os.path.join(os.path.expanduser("~"), ".cache", "huggingface", "lerobot", self.repo_id)
@@ -146,6 +189,90 @@ class LeRobotWriter:
         self.existing_frames += n_frames
         
         cprint(f"   Episode {self.existing_episodes - 1}: {n_frames} frames", "cyan")
+
+    def _append_episode_v21(self, episode_data: dict, episode_ref=None):
+        """Write episode in LeRobot v2.1 format (per-episode parquet + per-episode video)."""
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        if self._features is None:
+            self._features = self._build_features(episode_data)
+            self._sample_keys = set(episode_data.keys())
+
+        # Construct state array (proprio + progress if present)
+        state = episode_data["state"].astype(np.float32)
+        if "progress" in episode_data:
+            prog = np.array(episode_data["progress"], dtype=np.float32)
+            if prog.ndim == 1:
+                prog = prog[:, None]
+            state = np.concatenate([state, prog], axis=1)
+
+        action = episode_data["action"].astype(np.float32)
+        n_frames = len(state)
+        chunk_idx = self.existing_episodes // 1000
+
+        # 1. Parquet
+        parquet_dir = Path(self.local_dir) / "data" / f"chunk-{chunk_idx:03d}"
+        parquet_dir.mkdir(parents=True, exist_ok=True)
+        parquet_path = parquet_dir / f"episode_{self.existing_episodes:06d}.parquet"
+
+        frame_indices = np.arange(n_frames, dtype=np.int64)
+        timestamps = (frame_indices / float(self.fps)).astype(np.float32)
+        global_indices = np.arange(self.existing_frames, self.existing_frames + n_frames, dtype=np.int64)
+        episode_indices = np.full((n_frames,), self.existing_episodes, dtype=np.int64)
+        task_indices = np.zeros((n_frames,), dtype=np.int64)
+
+        table = pa.table({
+            "observation.state": pa.array(list(state), type=pa.list_(pa.float32(), state.shape[1])),
+            "action": pa.array(list(action), type=pa.list_(pa.float32(), action.shape[1])),
+            "timestamp": pa.array(timestamps, type=pa.float32()),
+            "frame_index": pa.array(frame_indices, type=pa.int64()),
+            "episode_index": pa.array(episode_indices, type=pa.int64()),
+            "index": pa.array(global_indices, type=pa.int64()),
+            "task_index": pa.array(task_indices, type=pa.int64()),
+        })
+        pq.write_table(table, parquet_path)
+
+        # 2. Videos via PyAV
+        for cam_key, rgb_key in (("front", "front_rgb"), ("wrist", "wrist_rgb")):
+            if rgb_key in episode_data:
+                vid_dir = Path(self.local_dir) / "videos" / f"chunk-{chunk_idx:03d}" / f"observation.images.{cam_key}"
+                vid_path = vid_dir / f"episode_{self.existing_episodes:06d}.mp4"
+                _write_mp4_pyav(episode_data[rgb_key], vid_path, self.fps)
+
+        # 3. Stats tracking
+        def _calc_stats(arr):
+            return {
+                "min": np.min(arr, axis=0).astype(float).tolist(),
+                "max": np.max(arr, axis=0).astype(float).tolist(),
+                "mean": np.mean(arr, axis=0).astype(float).tolist(),
+                "std": np.std(arr, axis=0).astype(float).tolist(),
+                "count": [int(n_frames)],
+            }
+
+        self._v21_episodes.append({
+            "episode_index": int(self.existing_episodes),
+            "tasks": [self.task],
+            "length": int(n_frames),
+        })
+        self._v21_episodes_stats.append({
+            "episode_index": int(self.existing_episodes),
+            "stats": {
+                "observation.state": _calc_stats(state),
+                "action": _calc_stats(action),
+            }
+        })
+
+        # Prehensio sidecar
+        self._record_prehensio_meta(
+            episode_ref=episode_ref,
+            episode_index=self.existing_episodes,
+            n_frames=n_frames,
+        )
+
+        self.existing_episodes += 1
+        self.existing_frames += n_frames
+        cprint(f"   Episode {self.existing_episodes - 1}: {n_frames} frames (LeRobot v2.1)", "cyan")
 
     def _record_prehensio_meta(self, episode_ref, episode_index: int,
                               n_frames: int):
@@ -243,6 +370,9 @@ class LeRobotWriter:
 
     def finalize(self, push: bool = False):
         """Finalize the LeRobot dataset (push if requested)."""
+        if self.is_v21:
+            return self._finalize_v21(push=push)
+
         if self.dataset is None:
             cprint("⚠️  No episodes to write to LeRobot", "yellow")
             return
@@ -258,6 +388,131 @@ class LeRobotWriter:
             cprint(f"🚀 Pushed to HuggingFace: {self.repo_id}", "green")
 
         cprint(f"💾 LeRobot gespeichert: {self.local_dir}", "green")
+        cprint(f"   Episodes: {self.existing_episodes}, Frames: {self.existing_frames}", "green")
+
+    def _finalize_v21(self, push: bool = False):
+        """Finalize LeRobot v2.1 dataset metadata."""
+        if self.existing_episodes == 0:
+            cprint("⚠️  No episodes to write to LeRobot v2.1", "yellow")
+            return
+
+        meta_dir = Path(self.local_dir) / "meta"
+        meta_dir.mkdir(parents=True, exist_ok=True)
+
+        # 1. meta/episodes.jsonl
+        with open(meta_dir / "episodes.jsonl", "w") as f:
+            for ep in self._v21_episodes:
+                f.write(json.dumps(ep) + "\n")
+
+        # 2. meta/tasks.jsonl
+        with open(meta_dir / "tasks.jsonl", "w") as f:
+            f.write(json.dumps({"task_index": 0, "task": self.task}) + "\n")
+
+        # 3. meta/episodes_stats.jsonl
+        with open(meta_dir / "episodes_stats.jsonl", "w") as f:
+            for ep_s in self._v21_episodes_stats:
+                f.write(json.dumps(ep_s) + "\n")
+
+        # 4. meta/stats.json (global pooled stats)
+        global_stats = {}
+        for feat in ("observation.state", "action"):
+            mins = np.array([ep["stats"][feat]["min"] for ep in self._v21_episodes_stats])
+            maxs = np.array([ep["stats"][feat]["max"] for ep in self._v21_episodes_stats])
+            means = np.array([ep["stats"][feat]["mean"] for ep in self._v21_episodes_stats])
+            stds = np.array([ep["stats"][feat]["std"] for ep in self._v21_episodes_stats])
+            counts = np.array([ep["stats"][feat]["count"][0] for ep in self._v21_episodes_stats])
+            total_cnt = max(int(np.sum(counts)), 1)
+
+            g_min = np.min(mins, axis=0).tolist()
+            g_max = np.max(maxs, axis=0).tolist()
+            g_mean = np.sum(means * counts[:, None], axis=0) / total_cnt
+            ex2 = np.sum((stds**2 + means**2) * counts[:, None], axis=0) / total_cnt
+            g_var = np.maximum(ex2 - g_mean**2, 0.0)
+            g_std = np.sqrt(g_var).tolist()
+
+            global_stats[feat] = {
+                "min": g_min,
+                "max": g_max,
+                "mean": g_mean.tolist(),
+                "std": g_std,
+                "count": [total_cnt],
+            }
+
+        if "front_rgb" in self._sample_keys:
+            global_stats["observation.images.front"] = {
+                "min": [[[0.0]], [[0.0]], [[0.0]]],
+                "max": [[[1.0]], [[1.0]], [[1.0]]],
+                "mean": [[[0.485]], [[0.456]], [[0.406]]],
+                "std": [[[0.229]], [[0.224]], [[0.225]]]
+            }
+            # Alias for canonical Flex-pi RoboTwin cam naming
+            global_stats["observation.images.cam_high"] = global_stats["observation.images.front"]
+
+        if "wrist_rgb" in self._sample_keys:
+            global_stats["observation.images.wrist"] = {
+                "min": [[[0.0]], [[0.0]], [[0.0]]],
+                "max": [[[1.0]], [[1.0]], [[1.0]]],
+                "mean": [[[0.485]], [[0.456]], [[0.406]]],
+                "std": [[[0.229]], [[0.224]], [[0.225]]]
+            }
+            # Alias for canonical Flex-pi RoboTwin cam naming
+            global_stats["observation.images.cam_left_wrist"] = global_stats["observation.images.wrist"]
+
+        with open(meta_dir / "stats.json", "w") as f:
+            json.dump(global_stats, f, indent=4)
+
+        # Mirror features for canonical Flex-pi RoboTwin cam names
+        if "observation.images.front" in self._features:
+            self._features["observation.images.cam_high"] = dict(self._features["observation.images.front"])
+        if "observation.images.wrist" in self._features:
+            self._features["observation.images.cam_left_wrist"] = dict(self._features["observation.images.wrist"])
+
+        # Create symlinks for canonical cam folders in all video chunks
+        videos_dir = Path(self.local_dir) / "videos"
+        if videos_dir.exists():
+            for chunk_dir in videos_dir.glob("chunk-*"):
+                front_dir = chunk_dir / "observation.images.front"
+                cam_high_dir = chunk_dir / "observation.images.cam_high"
+                if front_dir.exists() and not cam_high_dir.exists():
+                    try:
+                        cam_high_dir.symlink_to("observation.images.front")
+                    except OSError:
+                        pass
+                wrist_dir = chunk_dir / "observation.images.wrist"
+                cam_wrist_dir = chunk_dir / "observation.images.cam_left_wrist"
+                if wrist_dir.exists() and not cam_wrist_dir.exists():
+                    try:
+                        cam_wrist_dir.symlink_to("observation.images.wrist")
+                    except OSError:
+                        pass
+
+        # 5. meta/info.json
+        chunk_count = (self.existing_episodes - 1) // 1000 + 1
+        num_vids = self.existing_episodes * sum(1 for k in ("front_rgb", "wrist_rgb") if k in self._sample_keys)
+        info = {
+            "codebase_version": "v2.1",
+            "robot_type": "ur10e",
+            "total_episodes": self.existing_episodes,
+            "total_frames": self.existing_frames,
+            "total_tasks": 1,
+            "total_videos": num_vids,
+            "total_chunks": chunk_count,
+            "chunks_size": 1000,
+            "fps": self.fps,
+            "splits": {
+                "train": f"0:{self.existing_episodes}"
+            },
+            "data_path": "data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet",
+            "video_path": "videos/chunk-{episode_chunk:03d}/{video_key}/episode_{episode_index:06d}.mp4",
+            "features": self._features,
+        }
+        with open(meta_dir / "info.json", "w") as f:
+            json.dump(info, f, indent=4)
+
+        # 6. Prehensio index
+        self._write_prehensio_index()
+
+        cprint(f"💾 LeRobot v2.1 gespeichert: {self.local_dir}", "green")
         cprint(f"   Episodes: {self.existing_episodes}, Frames: {self.existing_frames}", "green")
 
     def _build_features(self, sample_episode: dict) -> dict:
@@ -289,8 +544,19 @@ class LeRobotWriter:
                     ])
                 elif hand_hw == "tesollo":
                     pinch = proprio_cfg.get("hand", {}).get("pinch", False)
-                    n_joints = 8 if pinch else 20
-                    dim_names.extend([f"tesollo_joint_{i}" for i in range(n_joints)])
+                    exclude_spread = proprio_cfg.get("hand", {}).get("exclude_spread", False)
+                    if pinch:
+                        dim_names.extend([f"tesollo_joint_{i}" for i in range(8)])
+                    elif exclude_spread:
+                        dim_names.extend([
+                            "rj_dg_1_1", "rj_dg_1_2", "rj_dg_1_3", "rj_dg_1_4",
+                            "rj_dg_2_2", "rj_dg_2_3", "rj_dg_2_4",
+                            "rj_dg_3_2", "rj_dg_3_3", "rj_dg_3_4",
+                            "rj_dg_4_2", "rj_dg_4_3", "rj_dg_4_4",
+                            "rj_dg_5_2", "rj_dg_5_3", "rj_dg_5_4",
+                        ])
+                    else:
+                        dim_names.extend([f"tesollo_joint_{i}" for i in range(20)])
             elif c_type == "force":
                 force_enabled = proprio_cfg.get("hand", {}).get("force", {}).get("enabled", False)
                 if force_enabled:

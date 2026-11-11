@@ -59,7 +59,7 @@ workers:
     connection: wifi
     target: monty-server
     gpu_id: 0
-    schedule: 18:00-05:00
+    schedule: 12:00-05:00
     weekend_always: true
     min_free_vram_mb: 10000
     max_gpu_util_pct: 60
@@ -182,3 +182,61 @@ jobs:
   started_at: '2026-11-06 17:53:26'
   log_file: /home/mm/dev/il-visual-tactile/data/outputs/queue_logs/20261106_171233_prg_0003_smooth_w010_monty.log
   finished_at: '2026-11-06 19:15:41'
+- id: prg_0004_multitask
+  type: progress_head
+  split_json: progress_split_70_30.json
+  epochs: 30
+  batch_size: 128
+  lr: 0.001
+  extra_args: --progress_loss_weight 1.0 --state_loss_weight 0.5 --wandb_project ManiFlow
+    --wandb_name prg_0004_multitask_baseline
+  seed: 42
+  status: completed
+  worker: local_pc
+  started_at: '2026-11-10 18:20:27'
+  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261110_182027_prg_0004_multitask_local_pc.log
+  finished_at: '2026-11-10 19:01:25'
+- id: prg_0006_reg_only
+  type: progress_head
+  split_json: progress_split_70_30.json
+  epochs: 30
+  batch_size: 128
+  lr: 0.001
+  extra_args: --progress_loss_weight 1.0 --state_loss_weight 0.0 --wandb_project ManiFlow
+    --wandb_name prg_0006_reg_only
+  seed: 42
+  status: completed
+  started_at: '2026-11-10 19:01:25'
+  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261110_190125_prg_0006_reg_only_local_pc.log
+  failover_from: monty
+  failover_at: '2026-11-10 18:53:44'
+  worker: local_pc
+  finished_at: '2026-11-10 19:40:56'
+- id: prg_0005_cls_only
+  type: progress_head
+  split_json: progress_split_70_30.json
+  epochs: 30
+  batch_size: 128
+  lr: 0.001
+  extra_args: --progress_loss_weight 0.0 --state_loss_weight 0.5 --wandb_project ManiFlow
+    --wandb_name prg_0005_cls_only
+  seed: 42
+  status: completed
+  worker: local_pc
+  started_at: '2026-11-11 10:38:03'
+  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261111_103803_prg_0005_cls_only_local_pc.log
+  finished_at: '2026-11-11 11:19:33'
+- id: prg_0009_mt_prioritized
+  type: progress_head
+  split_json: progress_split_70_30.json
+  epochs: 30
+  batch_size: 128
+  lr: 0.001
+  extra_args: --progress_loss_weight 1.0 --state_loss_weight 1.0 --class_weights 0.7,1.5,0.8,2.2
+    --wandb_project ManiFlow --wandb_name prg_0009_mt_prioritized
+  seed: 42
+  status: completed
+  worker: local_pc
+  started_at: '2026-11-11 12:19:40'
+  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261111_121940_prg_0009_mt_prioritized_local_pc.log
+  finished_at: '2026-11-11 13:24:40'
