@@ -156,6 +156,22 @@ def blank_outcome(d: pathlib.Path, ckpt: str) -> dict:
     """
     meta = read_json(d / "meta.json")
     summary = read_json(d / "summary.json")
+    start_pos = meta.get("start_position")
+    start_height = meta.get("start_height")
+    start_mode = meta.get("start_mode")
+    part = meta.get("part")
+    foil_layer = meta.get("foil_layer")
+    scene = meta.get("scene")
+    plan_code = meta.get("plan_code")
+
+    notes = str(meta.get("notes") or "").strip()
+    struct_parts = [p for p in (start_pos, start_height, part, foil_layer) if p]
+    conditions_str = notes or (" / ".join(struct_parts) if struct_parts else "")
+    auto_tags = []
+    for tok in (start_pos, start_height, part, foil_layer):
+        if tok and tok not in auto_tags:
+            auto_tags.append(str(tok))
+
     return {
         "rollout": d.name,
         "rollout_index": rollout_index(d),
@@ -168,9 +184,16 @@ def blank_outcome(d: pathlib.Path, ckpt: str) -> dict:
         "failure_mode": None,
         "comment": "",
         "behavior": {k: None for k in BEHAVIOR_KEYS},
-        "tags": [],
-        # Setup context, from --notes at record time.
-        "conditions": meta.get("notes", "").strip(),
+        "tags": auto_tags,
+        # Setup context, from rollout_gate / /rollout_condition / --notes at record time.
+        "conditions": conditions_str,
+        "start_mode": start_mode,
+        "start_position": start_pos,
+        "start_height": start_height,
+        "part": part,
+        "foil_layer": foil_layer,
+        "scene": scene,
+        "plan_code": plan_code,
         "duration_s": summary.get("duration_s"),
         "stop_reason": summary.get("stop_reason"),
         "num_inference_steps": meta.get("num_inference_steps"),
@@ -348,6 +371,7 @@ CSV_COLUMNS = [
     "rollout", "rollout_index", "verdict", "success", "failure_mode",
     "duration_s", "chunks", "num_inference_steps", "stop_reason",
     *(f"behavior_{k}" for k in BEHAVIOR_KEYS),
+    "start_mode", "start_position", "start_height", "part", "foil_layer",
     "tags", "conditions", "comment", "annotator", "annotated_wall",
     "started_wall",
 ]

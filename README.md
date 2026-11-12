@@ -243,38 +243,49 @@ export FOLDER_NAME="box_opening_collection"
 ### Recording
 
 ```bash
-python data/record_utils/record.py
+# Teleop demonstrations (random start poses, Vive Tracker triggered)
+python data/recording/record_utils/record.py
+
+# HG-DAgger intervention recording (SVO2 + Wrist Bag, driven via Robotics Workbench or /rollout_gate_cmd)
+python data/recording/record_utils/record_dagger.py
 ```
 
-### Post-processing
+### Robotics Workbench & Shared Conditions (`http://127.0.0.1:8790`)
 
-Run in order: discard unwanted takes, derive point clouds, then merge into a
-dataset.
+The unified **Robotics Workbench** combines rollout evaluation, model deployment, teleop demo recording, HG-DAgger recording, and labeling in one UI (`ui/deploy/server.py`, shared store in `data/recording/record_utils/episode_store.py`):
 
 ```bash
-python data/record_utils/remove_recordings.py
-python data/record_utils/generatePointCloud.py
-python data/record_utils/merge_episodes.py
+./scripts/workbench.sh              # live ROS2 hardware / ros2_dev stack
+./scripts/workbench.sh --mock       # UI simulator mode (ui/deploy/mock_dagger.py)
 ```
 
-To produce a LeRobot-format dataset instead run this command in lerobot-dataset-visualizer:
+- **Shared Conditions (`/rollout_condition` + `ConditionBar`):** Box height (`mitte` / `oben` / `unten`), part (`a_saeule` / `b_saeule` / `heckleuchte` + custom parts), slot position (`P1`–`P5`), foil layer (`L1`–`L3`), and notes are persisted centrally and consumed across **Eval & Gate**, **Record Demos**, **HG-DAgger**, and **Labeling**.
+- **Record Demos (`Record Demos` tab):** Set target collection and conditions above the recorder, launch mock/hardware `record.py`, and record Vive-triggered demos writing `meta.json`, `labels.json`, and `preview_start.jpg` / `preview_end.jpg`.
+- **Labeling (`Labeling` tab → `Demos & HG-DAgger Episodes` & `Rollout Eval`):** Filter collections (`All`, `HG-DAgger`, `Incomplete`, `Success`, `Failed`), inspect start/end frames and intervention counts, relabel episodes, or grade hardware rollouts (`S`/`P`/`F`/`V`).
+
+> *Legacy standalone Record Dashboard fallback on `:8792`:* `./scripts/record_dashboard.sh` (`ui/record/server.py`).
+
+### Post-processing & Extraction
+
+Clean unwanted takes, extract synchronized point clouds / proprioception / wrist RGB (with automatic `PAUSED` filtering and `intervention.npy` export for HG-DAgger SVO2 takes), then build datasets:
 
 ```bash
-bun dev
+python data/recording/record_utils/clean_episodes.py
+python data/recording/record_extractor/extract_episodes.py
 ```
 
 ### Building configured datasets
 
 ```bash
-python data/dataset_builder/cli.py --config box_opening_baseline.yaml
-python data/dataset_builder/cli.py --config foil_lifting.yaml
+python data/datasets/dataset_builder/cli.py --config box_opening_baseline.yaml
+python data/datasets/dataset_builder/cli.py --config foil_lifting.yaml
 ```
 
 ### Inspecting data
 
 ```bash
 # Single point-cloud frame
-python data/record_utils/visualize/visualize_pointcloud.py \
+python data/recording/record_utils/visualize/visualize_pointcloud.py \
   --path /ros2_ws/data/episodes/foil_lifting_collection/episode_001_success/point_cloud/frame_0001.npy
 
 # A LeRobot dataset episode
@@ -282,8 +293,8 @@ lerobot-dataset-viz --repo-id Marco2929/box_opening_baseline --episode-index 0 \
   --root /root/.cache/huggingface/lerobot/Marco2929/box_opening_baseline --mode local
 
 # Interactive progress label viewer (with camera feeds and grasp signals)
-python data/record_utils/label_viewer.py --review
-python data/record_utils/label_viewer.py --only folien_unten_b_sauele/episode_041_success
+python data/recording/record_utils/label_viewer.py --review
+python data/recording/record_utils/label_viewer.py --only folien_unten_b_sauele/episode_041_success
 ```
 
 *Controls:* `Arrow keys` (frame +/-1), `Shift + Arrows` (+/-10), `a`/`d` (next/previous event), `n`/`p` (episode), `q` (quit).
@@ -426,6 +437,20 @@ Four terminals, in this order:
 The control node starts inactive: the policy runs inference continuously, but no
 motion is executed until the policy gate is opened.
 
+### Robotics Workbench (Deploy, Gate, Record, HG-DAgger & Labeling)
+
+This is the default workflow for hardware runs without switching between terminals. Launch the unified workbench (after bringing up the robot drivers and cameras) and open `http://127.0.0.1:8790`:
+
+```bash
+./scripts/workbench.sh              # live hardware stack
+./scripts/workbench.sh --mock       # UI simulator (Mock DAgger & Mock Policy/Record)
+```
+
+- **Deploy & Models:** Select curated presets from [`ui/deploy/checkpoints.yaml`](ui/deploy/checkpoints.yaml) or any run under `data/training/models/` (and pin new ones), then start/stop `deploy_relative.py` / `deploy.py`, Progress Head (`--enable-stop`), and `log_rollout.py` with live logs.
+- **Eval & Gate:** View Regression/Classifier heads, EE pose (`TF` + target Z), and wrist/front camera streams; trigger start-pose gated rollouts (`P1..P5`, `unten`/`mitte`/`oben`, part, `L1`–`L3`, notes) and `STOP GATE (ESC)`. `log_rollout.py` stays running across rollouts and only restarts automatically when export parameters change.
+- **Record Demos & HG-DAgger:** Both recording workflows share the structured condition preset above the workflow controls. In **HG-DAgger**, pick `1. Scene Condition & Collection` first, then follow the horizontal **`2. HG-DAgger Workflow Tree`** (`Setup`: `1. Approach Start` / `2. Start Policy` / `▶ Approach & Start` → `Intervention Loop`: `POLICY ⇄ PAUSED ⇄ TELEOP`, where `PAUSED ⇄ TELEOP` is driven physically via Vive Tracker Btn 3 and UI supports `⏸ Pause` / `▶ Resume` plus `⚡ Mock Vive` in mock mode → `Finish & Save`: `✓ Success` / `✕ Failed` / `Discard Episode`).
+- **Labeling:** Switch between `Rollout Eval` (grades hardware rollouts under `data/rollouts/runs/`, writes `outcome.json`, and updates `results.jsonl`, `index.csv`, and `REPORT.md`) and `Demos & HG-DAgger Episodes` (inspects start/end frames, HG-DAgger intervention counts, and edits `labels.json` / success status).
+
 ### Standalone control
 
 Without the DAgger recorder, the gate is toggled manually:
@@ -438,13 +463,12 @@ ros2 topic pub --once /policy_gate std_msgs/msg/Bool "{data: true}"
 ros2 topic pub --once /policy_gate std_msgs/msg/Bool "{data: false}"
 ```
 
-### DAgger recording mode
+### HG-DAgger recording mode
 
-The recorder drives the policy gate and teleop handover itself, so the manual
-gate commands above are not needed:
+`record_dagger.py` drives the rollout start-pose gate (`/rollout_gate_cmd` `goto` / `start`, opening all 20 hand joints to `0.0`), manages `/controller_manager/switch_controller` cleanly between `cartesian_motion_controller` and `forward_position_controller`, listens to Vive Tracker Button 3 (`POLICY → PAUSED` and `PAUSED ⇄ TELEOP`), records ZED SVO2 + wrist ROS 2 bag, and stamps structured condition labels into `meta.json` / `labels.json`:
 
 ```bash
-python data/record_utils/record_dagger.py
+python data/recording/record_utils/record_dagger.py
 ```
 
 ---
@@ -465,15 +489,17 @@ python data/rollouts/tools/log_rollout.py \
   --notes "Palette Nominalhoehe"
 ```
 
-`--notes` becomes the label in every plot and table, so record the condition
-that was varied (pallet height, foil thickness) rather than leaving it empty.
+`log_rollout.py` subscribes to `/rollout_gate_cmd` and latched `/rollout_condition`, writing structured fields (`start_mode`, `start_position`, `start_height`, `part`, `foil_layer`, `scene`, `plan_code`) into each rollout's `meta.json` automatically alongside `--notes`.
 
 Each gate open/close pair writes one `rollout_NNN/` directory. `Ctrl-C` closes
 a rollout that is still open.
 
 ```bash
-# Start rollout: navigates arm to start pose (P1..P5) and opens policy gate
-./data/rollouts/tools/rollout_gate.sh start P1
+# Approach start pose & open hand to [0.0]*20, then immediately open policy gate
+./data/rollouts/tools/rollout_gate.sh start P1 --height unten
+
+# Approach start pose & open hand to [0.0]*20, then hold ready (gate stays closed)
+./data/rollouts/tools/rollout_gate.sh goto P1 --height unten
 
 # Stop rollout: deactivates policy and holds pose (or press [ENTER] in gate terminal)
 ./data/rollouts/tools/rollout_gate.sh stop
@@ -485,7 +511,7 @@ a rollout that is still open.
 
 ### Labeling success and behaviour
 
-To label success and qualitative behaviour, a separate script extracts the info from the policy run:
+To label success and qualitative behaviour (propagating structured condition fields from `meta.json` into `outcome.json`, auto-tags, and `index.csv`):
 
 ```bash
 python3 data/rollouts/tools/annotate_rollouts.py --ckpt "foil_lifting_relative_e40"

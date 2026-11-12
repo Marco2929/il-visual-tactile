@@ -142,9 +142,17 @@ HAND_MAX_STEP_DEG = 6.0      # 120 deg/s at 20 Hz; joint limit is 180 deg/s
 # Time given to the controller to reach each commanded point. One control
 # period is the natural choice: the next action arrives exactly then.
 HAND_POINT_DURATION_S = 1.0 / CONTROL_HZ
-# The initial move is a real motion from wherever the hand sits to the start
-# pose, so it gets its own, slower budget.
-HAND_INIT_DURATION_S = 2.5
+# WARNING: Originally 2.5 s so tick #0 could move slowly from an arbitrary
+# hand pose to the first commanded pose (since _stabilize_hand() does not clamp
+# when _last_hand_deg is None). Lowered to 0.05 s because the hand is now
+# pre-positioned externally before rollout start. Potential failure mode if a
+# rollouts where the hand is NOT near the first action when the policy starts:
+# tick #0 commands the full jump in 50 ms, which can snap the fingers or
+# make the hand trajectory controller saturate/reject the point.
+HAND_INIT_DURATION_S = 0.05
+# Time budget when opening all hand joints to 0.0 rad on rollout_gate approach
+# (matches the README test-trajectory duration).
+HAND_OPEN_DURATION_S = 2.5
 
 # --- Arm approach ramp ---
 # The arm has the same problem the hand solves with HAND_INIT_DURATION_S, but
@@ -210,6 +218,7 @@ class TesolloCartesianExecutor(Node):
 
         # --- Rollout Start Position Approaching ---
         self._approaching_start_pos = False
+        self._rollout_auto_activate = True
         self._start_target_pose: Optional[np.ndarray] = None
         self._current_pos_name: Optional[str] = None
         self._current_pos_height: str = "mitte"
@@ -321,7 +330,7 @@ class TesolloCartesianExecutor(Node):
             self._deactivate("Policy DONE - task complete.")
 
     def _rollout_gate_cmd_cb(self, msg: String):
-        """Handle rollout gate commands: e.g. 'start P1', 'P1', 'start P2 --height unten', 'stop'."""
+        """Handle rollout gate commands: 'start P1 --height mitte', 'goto P1 --height mitte', 'stop'."""
         text = msg.data.strip()
         self.get_logger().info(f"[RolloutGate] Received command: '{text}'")
 
@@ -333,16 +342,20 @@ class TesolloCartesianExecutor(Node):
 
         pos_str = "P1"
         height_str = "mitte"
+        auto_activate = True
 
         if text.startswith("{"):
             try:
                 import json
                 payload = json.loads(text)
-                if payload.get("cmd", "").lower() in ("stop", "halt"):
+                cmd_name = str(payload.get("cmd", "")).strip().lower()
+                if cmd_name in ("stop", "halt"):
                     self._approaching_start_pos = False
                     self._start_target_pose = None
                     self._deactivate("Policy INACTIVE via rollout_gate stop.")
                     return
+                if cmd_name == "goto":
+                    auto_activate = False
                 pos_str = payload.get("position", "P1")
                 height_str = payload.get("height", "mitte")
             except Exception as e:
@@ -351,7 +364,8 @@ class TesolloCartesianExecutor(Node):
                 return
         else:
             parts = text.split()
-            if parts and parts[0].lower() == "start":
+            if parts and parts[0].lower() in ("start", "goto"):
+                auto_activate = parts[0].lower() == "start"
                 parts = parts[1:]
             if parts:
                 pos_str = parts[0]
@@ -373,6 +387,7 @@ class TesolloCartesianExecutor(Node):
         self._start_target_pose = target_pose
         self._current_pos_name = f"{pos_code} ({pos_lbl})"
         self._current_pos_height = height_str
+        self._rollout_auto_activate = auto_activate
         self._approaching_start_pos = True
         self.policy_active = False
         self.schedule.flush()
@@ -380,10 +395,16 @@ class TesolloCartesianExecutor(Node):
         self.hand_smoother.reset()
         self._last_pose = self._read_current_pose()
 
+        # Open all hand joints to 0.0 rad smoothly while the arm moves to start pose.
+        self._publish_hand_pose(np.zeros(HAND_DIM, dtype=np.float64), HAND_OPEN_DURATION_S)
+        self._last_hand_deg = np.zeros(HAND_DIM, dtype=np.float64)
+        self._hand_initialised = True
+
+        mode_lbl = "start" if auto_activate else "goto"
         self.get_logger().info(
-            f"[RolloutGate] Moving arm to {self._current_pos_name} @ height '{height_str}' "
-            f"(target: {np.round(target_pose[:3], 3).tolist()})...")
-        self._publish_rollout_status("moving", f"{pos_code}:{height_str}:start")
+            f"[RolloutGate] Moving arm ({mode_lbl}) to {self._current_pos_name} @ height '{height_str}' "
+            f"+ opening hand to 0.0 (target: {np.round(target_pose[:3], 3).tolist()})...")
+        self._publish_rollout_status("moving", f"{pos_code}:{height_str}:{mode_lbl}")
 
     def _publish_rollout_status(self, status: str, detail: str = ""):
         msg = String()
@@ -466,15 +487,23 @@ class TesolloCartesianExecutor(Node):
             dist = float(np.linalg.norm(gap))
 
             if dist < APPROACH_DONE_M:
-                # Target start position reached! Hand over to policy
+                # Target start position reached!
                 self._approaching_start_pos = False
-                self.policy_active = True
+                self._start_target_pose = None
                 self._approaching = True
                 self._last_pose = self._read_current_pose()
-                self.get_logger().info(
-                    f"[RolloutGate] Reached start position {self._current_pos_name} "
-                    f"({dist * 1000:.0f} mm residual). Policy ACTIVE!")
-                self._publish_rollout_status("active", f"{self._current_pos_name}")
+                if self._rollout_auto_activate:
+                    self.policy_active = True
+                    self.get_logger().info(
+                        f"[RolloutGate] Reached start position {self._current_pos_name} "
+                        f"({dist * 1000:.0f} mm residual). Policy ACTIVE!")
+                    self._publish_rollout_status("active", f"{self._current_pos_name}")
+                else:
+                    self.policy_active = False
+                    self.get_logger().info(
+                        f"[RolloutGate] Reached start position {self._current_pos_name} "
+                        f"({dist * 1000:.0f} mm residual). Ready (waiting for gate).")
+                    self._publish_rollout_status("ready", f"{self._current_pos_name}")
                 return
 
             limited = self._approach_limit(self._start_target_pose)

@@ -12,7 +12,7 @@ The directory layout follows the end-to-end data progression from physical teleo
 data/
 ├── recording/                   # Stage 1: Data Acquisition & Teleoperation
 │   ├── episodes/                # Raw SVO recordings & ROS 2 bag directories (external mount)
-│   ├── record_utils/            # Recording nodes (record.py, labels, camera_info)
+│   ├── record_utils/            # Recording nodes (record.py, record_dagger.py, episode_store.py, camera_info.py)
 │   ├── record_extractor/        # Point cloud, proprioception & RGB extraction
 │   └── calibration/             # Hand-eye and extrinsics camera calibration matrices
 │
@@ -46,7 +46,7 @@ data/
 
 ### Stage 1: Recording (`data/recording/`)
 * **`episodes/`**: Mounted externally (e.g. `/mnt/data/data`) to preserve SSD space on the main OS partition. Contains high-throughput raw ZED 2i SVO streams, synchronized force-torque arrays, and robot state.
-* **`record_utils/`**: Scripts for teleoperation recording (`record.py`), workspace boundary checks, and camera metadata extraction (`camera_info.py`).
+* **`record_utils/`**: Scripts for teleoperation & HG-DAgger recording (`record.py`, `record_dagger.py`), shared condition/collection store (`episode_store.py`), workspace boundary checks, and camera metadata extraction (`camera_info.py`).
 * **`record_extractor/`**: Offline point cloud extraction from neural depth SVO files into compressed numpy arrays.
 * **`calibration/`**: Extrinsic calibration matrices mapping the ZED 2i frame into the robot base frame (`base_link`).
 

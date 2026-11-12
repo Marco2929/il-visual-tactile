@@ -345,6 +345,15 @@ class DatasetConfig:
         return trim
 
     @property
+    def dagger_config(self) -> Dict:
+        """HG-DAgger frame filtering / provenance settings (defaults: no-op)."""
+        cfg = dict(self.raw.get("dagger", {}) or {})
+        cfg.setdefault("frame_filter", "all")
+        cfg.setdefault("min_frames", 1)
+        cfg.setdefault("store_intervention", False)
+        return cfg
+
+    @property
     def post_processing_config(self) -> Dict:
         return self.raw.get("post_processing", {})
 

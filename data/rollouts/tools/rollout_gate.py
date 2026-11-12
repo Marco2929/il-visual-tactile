@@ -70,6 +70,7 @@ class RolloutGateNode(Node):
         self.last_detail = ""
         self.is_active = False
         self.is_moving = False
+        self.is_ready = False
         self.error_msg = None
 
         self.status_sub = self.create_subscription(
@@ -89,18 +90,26 @@ class RolloutGateNode(Node):
         if status == "moving":
             self.is_moving = True
             self.is_active = False
+            self.is_ready = False
         elif status == "active":
             self.is_active = True
+            self.is_moving = False
+            self.is_ready = False
+        elif status == "ready":
+            self.is_ready = True
+            self.is_active = False
             self.is_moving = False
         elif status == "inactive":
             self.is_active = False
             self.is_moving = False
+            self.is_ready = False
         elif status == "error":
             self.error_msg = detail
 
-    def send_start(self, position: str, height: str = "mitte"):
+    def send_start(self, position: str, height: str = "mitte", goto_only: bool = False):
         msg = String()
-        msg.data = f"start {position} --height {height}"
+        verb = "goto" if goto_only else "start"
+        msg.data = f"{verb} {position} --height {height}"
         # Repeat publish twice to ensure volatile subscribers receive it
         for _ in range(3):
             self.cmd_pub.publish(msg)
@@ -118,23 +127,23 @@ class RolloutGateNode(Node):
             time.sleep(0.05)
 
 
-def run_start_and_monitor(node: RolloutGateNode, position: str, height: str, wait_for_stop: bool):
+def run_start_and_monitor(node: RolloutGateNode, position: str, height: str, wait_for_stop: bool, goto_only: bool = False):
     pos_code = position.upper() if position.upper() in POSITIONEN else position
     pos_lbl = POSITIONEN.get(pos_code, pos_code)
 
     print("\n" + "=" * 65)
-    print(f" [RolloutGate] START TEST: {pos_code} - {pos_lbl}")
+    print(f" [RolloutGate] {'GOTO' if goto_only else 'START TEST'}: {pos_code} - {pos_lbl}")
     print(f" [RolloutGate] Ziel-Höhe:  {height.upper()}")
     print("=" * 65)
-    print(" --> Sende Fahrbefehl an Roboter-Controller...")
+    print(" --> Sende Fahrbefehl (Arm + Hand 0.0) an Roboter-Controller...")
 
-    node.send_start(pos_code, height)
+    node.send_start(pos_code, height, goto_only=goto_only)
 
     # Spinner thread for ROS spinning
     spin_thread = threading.Thread(target=rclpy.spin, args=(node,), daemon=True)
     spin_thread.start()
 
-    # Wait for moving or active state
+    # Wait for moving or active/ready state
     t_start = time.time()
     last_print_dist = None
     timeout_s = 60.0
@@ -145,7 +154,7 @@ def run_start_and_monitor(node: RolloutGateNode, position: str, height: str, wai
             print(f"\n[FEHLER] Controller meldet: {node.error_msg}")
             return False
 
-        if node.is_active:
+        if node.is_ready if goto_only else node.is_active:
             break
 
         if node.is_moving:
@@ -163,16 +172,19 @@ def run_start_and_monitor(node: RolloutGateNode, position: str, height: str, wai
 
         time.sleep(0.1)
 
-    if not node.is_active:
+    if not (node.is_ready if goto_only else node.is_active):
         print("\n[WARNUNG] Startposition wurde innerhalb des Timeouts nicht bestätigt.")
         print("Überprüfe, ob 'cartesian_inference_control' aktiv ist.")
         return False
 
     print("\n\n" + "*" * 65)
-    print(f" >>> STARTPOSITION {pos_code} ERREICHT! POLICY IST JETZT AKTIV! <<<")
+    if goto_only:
+        print(f" >>> STARTPOSITION {pos_code} ERREICHT! (Hand offen, warte auf Gate) <<<")
+    else:
+        print(f" >>> STARTPOSITION {pos_code} ERREICHT! POLICY IST JETZT AKTIV! <<<")
     print("*" * 65)
 
-    if not wait_for_stop:
+    if goto_only or not wait_for_stop:
         print("(--no-wait aktiv: Kehre zur Shell zurück. Stop mit 'rollout_gate.py stop')\n")
         return True
 
@@ -283,9 +295,9 @@ def main():
             node.send_stop()
             print("[RolloutGate] Policy gestoppt. Arm hält Position.\n")
 
-        elif action_arg == "start":
+        elif action_arg in ("start", "goto"):
             pos = args.position if args.position else "P1"
-            run_start_and_monitor(node, pos, args.height, wait_for_stop=not args.no_wait)
+            run_start_and_monitor(node, pos, args.height, wait_for_stop=not args.no_wait, goto_only=(action_arg == "goto"))
 
         elif action_arg.upper() in POSITIONEN or action_arg.startswith("p"):
             # Shorthand: rollout_gate.py P1

@@ -52,7 +52,7 @@ from datetime import datetime
 import numpy as np
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from geometry_msgs.msg import PoseStamped
 from sensor_msgs.msg import JointState, PointCloud2
 from sensor_msgs_py import point_cloud2
@@ -184,14 +184,29 @@ class RolloutLogger(Node):
         self.latest = {n: None for n in JOINT_NAMES}
         self.warned_missing = False
 
+        # Latest start/condition context captured before gate open (rollout_gate
+        # and/or latched /rollout_condition JSON).
+        self.latest_gate_cmd: dict = {}
+        self.latest_condition: dict = {}
+
         qos_fast = QoSProfile(depth=500,
                               reliability=ReliabilityPolicy.RELIABLE,
                               history=HistoryPolicy.KEEP_LAST)
         qos_std = QoSProfile(depth=10,
                              reliability=ReliabilityPolicy.RELIABLE,
                              history=HistoryPolicy.KEEP_LAST)
+        qos_cond = QoSProfile(depth=1,
+                              reliability=ReliabilityPolicy.RELIABLE,
+                              durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                              history=HistoryPolicy.KEEP_LAST)
 
         self.create_subscription(Bool, "/policy_gate", self._gate_cb, qos_std)
+        self.create_subscription(String, "/rollout_gate_cmd",
+                                 self._gate_cmd_cb, qos_std)
+        self.create_subscription(String, "/rollout_gate_status",
+                                 self._gate_status_cb, qos_std)
+        self.create_subscription(String, "/rollout_condition",
+                                 self._condition_cb, qos_cond)
         self.create_subscription(Float64MultiArray, "/predicted_action_chunk",
                                  self._chunk_cb, qos_std)
         # /target_frame is the executor's OUTPUT: chunk actions after the
@@ -342,14 +357,28 @@ class RolloutLogger(Node):
             self.files[key] = open(self.dir / f"{key}.jsonl", "w",
                                    buffering=1)
 
+        cond = dict(self.latest_condition)
+        gate_ctx = dict(self.latest_gate_cmd)
+        start_pos = gate_ctx.get("position") or cond.get("position")
+        start_height = gate_ctx.get("height") or cond.get("boxhoehe")
+        start_mode = gate_ctx.get("start_mode") or cond.get("start_mode") or ("rollout_gate" if gate_ctx else "direct")
+        eff_notes = str(cond.get("notes") or "").strip() or self.args.notes
+
         meta = {
             "checkpoint": self.args.ckpt,
             "label": self.ckpt_label,
             "checkpoint_file": self.ckpt_stat,
             "run_dir": self.args.run_dir,
             "num_inference_steps": self.args.inference_steps,
-            "notes": self.args.notes,
+            "notes": eff_notes,
             "rollout_index": self.idx,
+            "start_mode": start_mode,
+            "start_position": start_pos,
+            "start_height": start_height,
+            "part": cond.get("bauteil"),
+            "foil_layer": cond.get("folienlage"),
+            "scene": cond.get("scene"),
+            "plan_code": cond.get("code"),
             "started_wall": datetime.now().isoformat(),
             "started_unix": self.t0_wall,
             "joint_names": JOINT_NAMES,
@@ -602,6 +631,61 @@ class RolloutLogger(Node):
             self._write("events", {"t": round(self._rel(), 4),
                                    "type": "progress",
                                    "value": float(msg.data[0])})
+
+    def _gate_cmd_cb(self, msg: String):
+        text = (msg.data or "").strip()
+        if not text:
+            return
+        low = text.lower()
+        if low in ("stop", "halt", "pause", "false", "0"):
+            return
+        pos = "P1"
+        height = "mitte"
+        if text.startswith("{"):
+            try:
+                p = json.loads(text)
+                if str(p.get("cmd", "")).lower() in ("stop", "halt"):
+                    return
+                pos = str(p.get("position") or "P1").upper()
+                height = str(p.get("height") or "mitte").lower()
+            except Exception:
+                return
+        else:
+            parts = text.split()
+            if parts and parts[0].lower() in ("start", "goto"):
+                parts = parts[1:]
+            if parts:
+                pos = parts[0].upper()
+            if len(parts) >= 3 and parts[1].lower() in ("--height", "-h"):
+                height = parts[2].lower()
+            elif ":" in pos:
+                pos, height = pos.split(":", 1)
+                height = height.lower()
+        self.latest_gate_cmd = {
+            "position": pos,
+            "height": height,
+            "start_mode": "rollout_gate",
+        }
+
+    def _gate_status_cb(self, msg: String):
+        text = (msg.data or "").strip()
+        if text.startswith("moving|"):
+            detail = text.split("|", 1)[1]
+            bits = detail.split(":")
+            if len(bits) >= 2 and bits[0]:
+                self.latest_gate_cmd = {
+                    "position": bits[0].upper(),
+                    "height": bits[1].lower(),
+                    "start_mode": "rollout_gate",
+                }
+
+    def _condition_cb(self, msg: String):
+        try:
+            payload = json.loads(msg.data)
+            if isinstance(payload, dict):
+                self.latest_condition = payload
+        except Exception:
+            pass
 
 
 def main():

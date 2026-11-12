@@ -20,17 +20,17 @@ from sensor_msgs.msg import CameraInfo, Image, JointState, Joy
 from std_msgs.msg import Bool
 from trajectory_msgs.msg import JointTrajectory
 
-# The recording plan (slot bookkeeping, labels.json, operator prompts) lives
-# in record_utils/plan/ and is optional: with PLAN_ENABLED=0 attach() returns
-# None and this file behaves exactly as before. Running record.py directly
-# does not put the parent of record_utils/ on sys.path, so both spellings are
-# tried rather than assuming one entry point.
 try:
-    from record_utils.plan import attach as attach_plan
+    import cv2
+except ImportError:
+    cv2 = None
+
+try:
+    from record_utils import episode_labels as el
 except ImportError:
     sys.path.insert(
         0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    from record_utils.plan import attach as attach_plan
+    from record_utils import episode_labels as el
 
 env = os.environ.get
 
@@ -42,6 +42,7 @@ env = os.environ.get
 WORKDIR = env("WORKDIR", "/root/ros2_ws/data/")
 FOLDER_NAME = env("FOLDER_NAME", "test_collection")
 EPISODES_SUBDIR = env("EPISODES_SUBDIR", "external")
+FOLLOW_PRESET_COLLECTION = env("RECORD_FOLLOW_PRESET", "0") == "1"
 
 # --- Wrist camera (Intel RealSense D435i or Orbbec Gemini 305) -------------
 # RealSense publishes a separate aligned depth topic; the Orbbec wrapper aligns
@@ -180,10 +181,16 @@ def _write_json(path, payload):
 
 
 class SVORecorder(Node):
-    def __init__(self):
-        super().__init__("svo_recorder")
+    def __init__(self, node_name: str = "svo_recorder"):
+        super().__init__(node_name)
 
-        self.root_dir = os.path.join(WORKDIR, "episodes", EPISODES_SUBDIR, FOLDER_NAME)
+        self.collection = FOLDER_NAME
+        if FOLLOW_PRESET_COLLECTION:
+            p = el.read_active_preset()
+            if p.get("collection"):
+                self.collection = p["collection"]
+
+        self.root_dir = os.path.join(WORKDIR, "episodes", EPISODES_SUBDIR, self.collection)
         os.makedirs(self.root_dir, exist_ok=True)
 
         self.episode_idx = 0
@@ -194,6 +201,12 @@ class SVORecorder(Node):
         self.pending_episode_dir = None
         self.pending_episode_idx = None
         self.confirmation_timer = None
+        self.last_episode_dir = None
+        self.last_episode_status = None
+
+        self._preview_mat = sl.Mat()
+        self._preview_start_saved = False
+        self._active_preset = el.read_active_preset()
 
         # UR arm state
         self.latest_arm_state = {name: None for name in UR_JOINT_NAMES}
@@ -230,27 +243,98 @@ class SVORecorder(Node):
 
         self.teleop_pub = self.create_publisher(Bool, "/teleop_enable", 10)
 
-        # Attached before the camera so a misconfigured plan (bad PLAN_BLOCK /
-        # PLAN_HEIGHT) is reported before the ZED is opened and held.
-        self.plan = attach_plan(self, root_dir=self.root_dir,
-                                collection=FOLDER_NAME)
-
         self.cam = sl.Camera()
         self.cam_lock = threading.Lock()
         self._init_camera()
 
+        self._init_subscriptions()
+
+        self._log_usage()
+
+        self._publish_status()
+        self.create_timer(1.0, self._publish_status)
+
+        self.grab_thread = threading.Thread(target=self._grab_loop, daemon=True)
+        self.grab_thread.start()
+
+    def _init_subscriptions(self):
         self._init_robot_subs()
         self._init_fingertip_subs()
         self.create_subscription(Joy, "libsurvive/joy", self._joy_cb, _qos(10, reliable=False))
         self._init_wrist_subs()
 
-        self._log_usage()
+    def _sync_preset_collection(self):
+        self._active_preset = el.read_active_preset()
+        if FOLLOW_PRESET_COLLECTION and self.state == State.IDLE:
+            col = self._active_preset.get("collection") or self.collection
+            if col != self.collection:
+                self.collection = col
+                self.root_dir = os.path.join(WORKDIR, "episodes", EPISODES_SUBDIR, self.collection)
+                os.makedirs(self.root_dir, exist_ok=True)
+                self.episode_idx = 0
+                self._wrist_intrinsics_saved = False
+                self._write_cam_intrinsics()
+                self.get_logger().info(f"Switched collection folder -> {self.root_dir}")
 
-        self.grab_thread = threading.Thread(target=self._grab_loop, daemon=True)
-        self.grab_thread.start()
+    def _write_cam_intrinsics(self):
+        try:
+            left = self.cam.get_camera_information().camera_configuration.calibration_parameters.left_cam
+            _write_json(os.path.join(self.root_dir, "camera_intrinsics.json"), {
+                "width": left.image_size.width, "height": left.image_size.height,
+                "fx": left.fx, "fy": left.fy, "cx": left.cx, "cy": left.cy,
+            })
+        except Exception:
+            pass
+
+    def _save_preview_jpg(self, filename: str) -> None:
+        if cv2 is None or not self.current_episode_dir:
+            return
+        try:
+            self.cam.retrieve_image(self._preview_mat, sl.VIEW.LEFT)
+            bgra = self._preview_mat.get_data()
+            if bgra is None or bgra.size == 0:
+                return
+            bgr = bgra[:, :, :3]
+            out_path = os.path.join(self.current_episode_dir, filename)
+            tmp_path = out_path + ".tmp.jpg"
+            if cv2.imwrite(tmp_path, bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 88]):
+                os.replace(tmp_path, out_path)
+        except Exception as exc:
+            self.get_logger().warn(f"Could not save preview {filename}: {exc}")
+
+    def _get_status_payload(self) -> dict:
+        state_names = {
+            State.IDLE: "IDLE",
+            State.SETUP: "SETUP",
+            State.RECORDING: "RECORDING",
+            State.CONFIRMING: "CONFIRMING",
+        }
+        return {
+            "mode": "hardware",
+            "pid": os.getpid(),
+            "state": state_names.get(self.state, "IDLE"),
+            "collection": self.collection,
+            "root_dir": self.root_dir,
+            "episode_idx": self.episode_idx,
+            "pending_episode": os.path.basename(self.pending_episode_dir) if self.pending_episode_dir else None,
+            "last_episode_dir": self.last_episode_dir,
+            "last_episode_status": self.last_episode_status,
+            "preset": el.read_active_preset(),
+            "checks": {
+                "arm_ready": bool(self.arm_ready),
+                "wrist_live": bool(self._is_wrist_camera_live()),
+                "ft_live": bool(self._is_hand_ft_live()),
+                "hand_joints_live": self.latest_hand_joints is not None,
+                "hand_action_live": self.latest_hand_action is not None,
+                "arm_action_live": bool(self._is_arm_action_live()),
+            },
+        }
+
+    def _publish_status(self) -> None:
+        el.write_recorder_status(self._get_status_payload())
 
     # --- Setup -------------------------------------------------------------
-    def _init_camera(self):
+    def _camera_init_params(self) -> sl.InitParameters:
         init = sl.InitParameters()
         init.camera_resolution = sl.RESOLUTION.HD720
         init.camera_fps = 60
@@ -258,6 +342,10 @@ class SVORecorder(Node):
         init.depth_minimum_distance = 200
         init.depth_maximum_distance = 2000
         init.sdk_verbose = 1
+        return init
+
+    def _init_camera(self):
+        init = self._camera_init_params()
         if self.cam.open(init) != sl.ERROR_CODE.SUCCESS:
             raise RuntimeError("ZED open failed")
 
@@ -486,18 +574,20 @@ class SVORecorder(Node):
             level, message = problem
             getattr(self.get_logger(), level)(message)
             return
+        self._sync_preset_collection()
         self.state = State.SETUP
         self.teleop_pub.publish(Bool(data=True))
-        self.get_logger().info("[SETUP] Teleop ACTIVE. Move to start position.")
-        # Announced here, while the operator is still free to arrange the box:
-        # by the time recording starts the setup is already fixed.
-        if self.plan:
-            self.plan.announce()
+        self.get_logger().info(
+            f"[SETUP] Teleop ACTIVE. Move to start position. "
+            f"(Preset: {self._active_preset.get('boxhoehe')}/{self._active_preset.get('bauteil')} "
+            f"{self._active_preset.get('position')} {self._active_preset.get('folienlage')})"
+        )
+        self._publish_status()
 
-    def _create_episode_directory(self):
+    def _create_episode_directory(self, suffixes=("_success", "_failed")):
         while True:
             ep_dir = os.path.join(self.root_dir, f"episode_{self.episode_idx:03d}")
-            if not any(os.path.exists(d) for d in (ep_dir, ep_dir + "_success", ep_dir + "_failed")):
+            if not any(os.path.exists(d) for d in [ep_dir] + [ep_dir + s for s in suffixes]):
                 break
             self.episode_idx += 1
         os.makedirs(ep_dir)
@@ -542,20 +632,31 @@ class SVORecorder(Node):
             self.teleop_pub.publish(Bool(data=False))
             return
 
-        # Labels are written at START, not at finalisation: an interrupted
-        # take still leaves a directory on disk, and which plan slot it
-        # belonged to is only known here.
-        if self.plan:
-            self.plan.on_episode_start(self.current_episode_dir, self.episode_idx)
+        # Re-read active UI preset right at episode start so height/position/layer/notes
+        # edited right before the Vive trigger are recorded accurately.
+        self._active_preset = el.read_active_preset()
+        self._preview_start_saved = False
+        el.write_episode_labels(
+            self.current_episode_dir,
+            self._active_preset,
+            collection=self.collection,
+            episode_idx=self.episode_idx,
+        )
 
         self.state = State.RECORDING
-        self.get_logger().info(f"[RECORDING] Episode {self.episode_idx} started.")
+        self.get_logger().info(
+            f"[RECORDING] Episode {self.episode_idx} started "
+            f"({self._active_preset.get('boxhoehe')}/{self._active_preset.get('bauteil')} "
+            f"{self._active_preset.get('position')} {self._active_preset.get('folienlage')})."
+        )
+        self._publish_status()
 
     def _stop_recording_internal(self):
         self.teleop_pub.publish(Bool(data=False))
         self.state = State.CONFIRMING
 
         with self.cam_lock:
+            self._save_preview_jpg(el.PREVIEW_END)
             self.cam.disable_recording()
         self._stop_bag_recording()
         self._log_force_coverage()
@@ -575,6 +676,7 @@ class SVORecorder(Node):
         self.confirmation_timer.daemon = True
         self.confirmation_timer.start()
         self.episode_idx += 1
+        self._publish_status()
 
     def _log_force_coverage(self):
         if not self._ft_frames_total:
@@ -633,19 +735,18 @@ class SVORecorder(Node):
                 f"episode_{self.pending_episode_idx:03d}_{suffix}")
             os.rename(self.pending_episode_dir, final_dir)
             self.get_logger().info(log_fmt.format(self.pending_episode_idx))
-            # After the rename, so the plan sees the final directory name -
-            # that name is what decides whether the slot counts as done.
-            if self.plan:
-                self.plan.on_episode_final(final_dir)
+            el.update_episode_labels(final_dir)
+            self.last_episode_dir = final_dir
+            self.last_episode_status = suffix
         self.pending_episode_dir = None
         self.state = State.IDLE
+        self._publish_status()
 
     def _discard_episode(self):
         """Delete the pending episode and reuse its index for the next take.
 
         Reusing the index keeps the numbering gap-free, so the episode count
-        always matches the highest index - otherwise a discarded take would
-        leave a hole and make the recording plan hard to follow.
+        always matches the highest index.
         """
         ep_dir = self.pending_episode_dir
         idx = self.pending_episode_idx
@@ -660,13 +761,12 @@ class SVORecorder(Node):
                 )
                 if idx is not None:
                     self.episode_idx = idx
-                if self.plan:
-                    self.plan.on_episode_discarded(ep_dir)
             except OSError as exc:
                 self.get_logger().error(
                     f"Could not delete {ep_dir}: {exc}. Left on disk."
                 )
         self.state = State.IDLE
+        self._publish_status()
 
     # --- Sensor callbacks --------------------------------------------------
     def _gripper_cb(self, msg: JointState):
@@ -805,6 +905,15 @@ class SVORecorder(Node):
     def _is_hand_ft_live(self) -> bool:
         return self._preferred_ft_source() is not None
 
+    def _should_record_joint_tick(self) -> bool:
+        return self.state == State.RECORDING
+
+    def _current_arm_action(self):
+        return self.latest_arm_action
+
+    def _extra_state_fields(self) -> dict:
+        return {}
+
     def _joint_cb(self, msg: JointState):
         """UR arm joint states; drives the recording tick."""
         for name, pos in zip(msg.name, msg.position):
@@ -815,10 +924,12 @@ class SVORecorder(Node):
             self.arm_ready = True
             self.get_logger().info("Arm joints ready.")
 
-        if self.state != State.RECORDING or not self.arm_ready:
+        if not self._should_record_joint_tick() or not self.arm_ready:
             return
 
-        # Schema must match extract_svo_force.py (SVO key "robot_state").
+        arm_action = self._current_arm_action()
+
+        # Schema must match extract_episodes.py (SVO key "robot_state").
         state_entry = {
             "timestamp_ns": msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec,
             "arm_joints": {
@@ -836,22 +947,22 @@ class SVORecorder(Node):
             # all-zero entry means the topic never published at all - the
             # identity quaternion below keeps it an invalid pose rather than a
             # plausible one at the origin.
-            "arm_action": (self.latest_arm_action.tolist()
-                           if self.latest_arm_action is not None
+            "arm_action": (arm_action.tolist()
+                           if arm_action is not None
                            else [0.0] * ARM_ACTION_DIM),
             # Commanded hand pose. Zero-filled when the mapper is not running,
             # which the coverage counter below reports.
             "hand_action": (self.latest_hand_action.tolist()
                             if self.latest_hand_action is not None
                             else [0.0] * HAND_NUM_JOINTS),
+            **self._extra_state_fields(),
         }
 
         self._arm_action_frames_total += 1
-        if self.latest_arm_action is None:
+        if arm_action is None:
             self._arm_action_frames_zero += 1
             self.get_logger().warn(
-                f"No arm action on {ARM_ACTION_TOPIC} - recording zeros "
-                f"for this frame.",
+                f"No arm action recorded - recording zeros for this frame.",
                 throttle_duration_sec=2.0,
             )
 
@@ -878,11 +989,21 @@ class SVORecorder(Node):
             self.pending_states_queue.append(state_entry)
 
     # --- ZED grab loop -----------------------------------------------------
+    def _should_ingest_svo(self) -> bool:
+        return self.state == State.RECORDING
+
+    def _on_grab_frame_locked(self):
+        return None
+
+    def _after_grab_frame_unlocked(self, frame_payload):
+        pass
+
     def _grab_loop(self):
         runtime = sl.RuntimeParameters(
             confidence_threshold=100, remove_saturated_areas=True, texture_confidence_threshold=100
         )
         while self.running and rclpy.ok():
+            unlocked_payload = None
             with self.cam_lock:
                 # self.running can clear while we waited for the lock, and the
                 # camera may already be closing.
@@ -890,19 +1011,36 @@ class SVORecorder(Node):
                     return
                 if self.cam.grab(runtime) != sl.ERROR_CODE.SUCCESS:
                     continue
-                if self.state != State.RECORDING:
-                    continue
 
-                with self.pending_lock:
-                    queued_states = self.pending_states_queue
-                    self.pending_states_queue = []
+                unlocked_payload = self._on_grab_frame_locked()
 
-                if queued_states:
-                    data = sl.SVOData()
-                    data.key = "robot_state"
-                    data.set_string_content(json.dumps(queued_states))
-                    data.timestamp_ns = self.cam.get_timestamp(sl.TIME_REFERENCE.IMAGE)
-                    self.cam.ingest_data_into_svo(data)
+                if self._should_ingest_svo():
+                    if not self._preview_start_saved:
+                        self._save_preview_jpg(el.PREVIEW_START)
+                        self._preview_start_saved = True
+
+                    with self.pending_lock:
+                        queued_states = self.pending_states_queue
+                        self.pending_states_queue = []
+
+                    if queued_states:
+                        data = sl.SVOData()
+                        data.key = "robot_state"
+                        data.set_string_content(json.dumps(queued_states))
+                        data.timestamp_ns = self.cam.get_timestamp(sl.TIME_REFERENCE.IMAGE)
+                        self.cam.ingest_data_into_svo(data)
+
+            if unlocked_payload is not None:
+                self._after_grab_frame_unlocked(unlocked_payload)
+
+    def _disable_outputs_on_shutdown(self):
+        self.teleop_pub.publish(Bool(data=False))
+
+    def _stop_active_episode_on_shutdown(self):
+        if self.state == State.RECORDING:
+            self._stop_recording_internal()
+        if self.state == State.CONFIRMING:
+            self._confirmation_timeout()
 
 
 def _shutdown(node):
@@ -916,29 +1054,18 @@ def _shutdown(node):
     """
     log = node.get_logger()
 
-    # Stop the robot first: teleop must not stay enabled after we exit.
+    # Stop the robot first: teleop/policy must not stay enabled after we exit.
     if rclpy.ok():
         try:
-            node.teleop_pub.publish(Bool(data=False))
+            node._disable_outputs_on_shutdown()
         except Exception as exc:
-            log.warn(f"Could not publish teleop disable: {exc}")
+            log.warn(f"Could not disable robot outputs: {exc}")
 
     # Close out an in-flight episode so SVO and bag are not left truncated.
     try:
-        if node.state == State.RECORDING:
-            node._stop_recording_internal()
-        if node.state == State.CONFIRMING:
-            node._confirmation_timeout()
+        node._stop_active_episode_on_shutdown()
     except Exception as exc:
         log.warn(f"Episode finalisation failed: {exc}")
-
-    # After finalisation, so the closing progress report counts the episode
-    # that was still running when Ctrl+C arrived.
-    try:
-        if node.plan:
-            node.plan.shutdown()
-    except Exception as exc:
-        log.warn(f"Plan shutdown failed: {exc}")
 
     # The grab thread touches self.cam, so it must be gone before close().
     # The old 1s join could return with the thread still inside cam.grab(),

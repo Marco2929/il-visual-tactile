@@ -9,7 +9,7 @@ from termcolor import cprint
 from config import DatasetConfig
 from cache import (
     load_front_rgb, load_front_depth, load_wrist_rgb, load_joint_states,
-    load_force, load_recorded_action, load_front_pc, load_wrist_pc,
+    load_force, load_recorded_action, load_intervention, load_front_pc, load_wrist_pc,
     merge_point_clouds,
 )
 from processing.proprioception import (
@@ -60,6 +60,8 @@ def process_episode(episode_dir: Path, config: DatasetConfig,
     joint_states = load_joint_states(episode_dir)
     force_raw = load_force(episode_dir)
     num_frames = len(joint_states)
+    raw_num_frames = num_frames
+    intervention = load_intervention(episode_dir, num_frames)
 
     # The teleoperator's actual command (arm + hand), or None on episodes
     # recorded before it was captured. Loaded at full rate and decimated with
@@ -92,6 +94,8 @@ def process_episode(episode_dir: Path, config: DatasetConfig,
         num_frames = len(joint_states)
         if recorded_action is not None:
             recorded_action = recorded_action[keep_idx]
+        if intervention is not None:
+            intervention = intervention[keep_idx]
 
     # --- 1d. Trim the approach away (optional) ---
     ee_pose = compute_ee_pose(joint_names, joint_states, chain)
@@ -119,10 +123,44 @@ def process_episode(episode_dir: Path, config: DatasetConfig,
             hand_state = hand_state[sl]
             if recorded_action is not None:
                 recorded_action = recorded_action[sl]
+            if intervention is not None:
+                intervention = intervention[sl]
             if keep_idx is not None:
                 keep_idx = keep_idx[sl]
             else:
-                keep_idx = sl
+                keep_idx = np.arange(raw_num_frames)[sl]
+            num_frames = len(joint_states)
+
+    # --- 1e. Optional HG-DAgger frame filtering ---------------------------
+    dagger_cfg = config.dagger_config
+    dagger_filter = dagger_cfg["frame_filter"]
+    if intervention is not None and dagger_filter != "all":
+        if dagger_filter == "intervention_only":
+            mask = intervention
+        elif dagger_filter == "from_first_intervention":
+            hits = np.flatnonzero(intervention)
+            mask = np.zeros_like(intervention, dtype=bool)
+            if len(hits) > 0:
+                mask[hits[0]:] = True
+        else:
+            raise ValueError(f"Unknown dagger.frame_filter: {dagger_filter!r}")
+
+        n_kept = int(np.count_nonzero(mask))
+        if n_kept < int(dagger_cfg["min_frames"]):
+            cprint(f"  ⊘ dropped (dagger.{dagger_filter}): {n_kept} frames", "yellow")
+            return None
+
+        if not np.all(mask):
+            joint_states = joint_states[mask]
+            if force_raw is not None:
+                force_raw = force_raw[mask]
+            ee_pose = ee_pose[mask]
+            hand_state = hand_state[mask]
+            if recorded_action is not None:
+                recorded_action = recorded_action[mask]
+            intervention = intervention[mask]
+            base_idx = np.arange(raw_num_frames) if keep_idx is None else np.asarray(keep_idx)
+            keep_idx = base_idx[mask]
             num_frames = len(joint_states)
 
     # --- 2. RGB (optional) ---
@@ -221,6 +259,13 @@ def process_episode(episode_dir: Path, config: DatasetConfig,
             raise ValueError("compute_progress returned None.")
             
         episode_data["progress"] = progress_signal
+
+    if dagger_cfg["store_intervention"]:
+        episode_data["intervention"] = (
+            intervention.astype(np.uint8)
+            if intervention is not None
+            else np.zeros(num_frames, dtype=np.uint8)
+        )
 
     # --- 8. Post-Processing ---
     episode_data = apply_post_processing(episode_data=episode_data, config=config.post_processing_config)

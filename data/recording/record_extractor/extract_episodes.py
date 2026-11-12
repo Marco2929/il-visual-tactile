@@ -37,7 +37,10 @@ import pyzed.sl as sl
 from termcolor import cprint
 from tqdm import tqdm
 
-for p in ("/root/ros2_ws/data/recording/record_utils", "/root/ros2_ws/data/record_utils"):
+_local_record_utils = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "record_utils"
+)
+for p in (_local_record_utils, "/root/ros2_ws/data/recording/record_utils", "/root/ros2_ws/data/record_utils"):
     if p not in sys.path and os.path.exists(p):
         sys.path.insert(0, p)
 
@@ -146,6 +149,8 @@ def parse_args():
     parser.add_argument('--no_trim_stale_start', dest='trim_stale_start',
                         action='store_false',
                         help='Keep the stale startup frames (not recommended).')
+    parser.add_argument('--keep_paused', action='store_true', default=False,
+                        help='Keep HG-DAgger frames tagged control_mode=paused (filtered by default).')
     parser.add_argument('--skip_qa', action='store_true',
                         help='Skip the inline quality assessment entirely.')
     parser.add_argument('--no_qa_plots', action='store_true',
@@ -365,7 +370,8 @@ FRAME_DIRS = (
 # Per-frame arrays. sync_gaps.npy is deliberately absent: it has one entry per
 # robot_state update, not per output frame, so slicing it would corrupt it.
 FRAME_ARRAYS = ('state.npy', 'force.npy', 'hand_action.npy',
-                'arm_action.npy', 'frame_timestamps_ns.npy')
+                'arm_action.npy', 'frame_timestamps_ns.npy',
+                'intervention.npy', 'control_mode.npy')
 
 
 def trim_episode_start(episode_dir, n_drop):
@@ -494,12 +500,18 @@ def extract_episode(episode_dir, args, source_fps = 60):
 
     num_frames = cam.get_svo_number_of_frames()
 
-    # Delete if too long
+    # Delete if too long (skip raw-length auto-delete on HG-DAgger episodes because
+    # paused waiting intervals inflate raw SVO frames before filtering).
+    is_dagger_ep = os.path.exists(os.path.join(episode_dir, "dagger_meta.json"))
     if num_frames > args.max_frames:
-        cam.close()
-        cprint(f"  [DELETE] {num_frames} frames > {args.max_frames} limit.", "red")
-        shutil.rmtree(episode_dir)
-        return False
+        if is_dagger_ep:
+            cprint(f"  [DAgger] Raw SVO has {num_frames} frames (> {args.max_frames}); "
+                   f"extracting and filtering paused frames first.", "yellow")
+        else:
+            cam.close()
+            cprint(f"  [DELETE] {num_frames} frames > {args.max_frames} limit.", "red")
+            shutil.rmtree(episode_dir)
+            return False
 
     # Output dirs
     front_rgb_dir = os.path.join(episode_dir, 'front_rgb')
@@ -522,12 +534,18 @@ def extract_episode(episode_dir, args, source_fps = 60):
     episode_forces = []
     episode_hand_actions = []
     episode_arm_actions = []
+    episode_interventions = []
+    episode_control_modes = []
     sync_gaps_ms = []
     output_timestamps_ns = []
     last_known_positions = np.zeros(STATE_DIM, dtype=np.float32)
     last_known_forces = np.zeros(HAND_FT_DIM, dtype=np.float32)
     last_known_hand_action = np.zeros(HAND_ACTION_DIM, dtype=np.float32)
     last_known_arm_action = np.zeros(ARM_ACTION_DIM, dtype=np.float32)
+    has_dagger_modes = False
+    last_control_mode = "demo"
+    last_intervention = False
+    skipped_paused_count = 0
     dropped_state_count = 0
     # Leading output frames written before the FIRST robot_state arrived. The
     # SVO starts recording a moment before record.py enters RECORDING, so the
@@ -627,6 +645,15 @@ def extract_episode(episode_dir, args, source_fps = 60):
                             if np.any(last_known_forces):
                                 force_seen_count += 1
 
+                        if 'control_mode' in chosen or 'intervention' in chosen:
+                            has_dagger_modes = True
+                        if chosen.get('control_mode'):
+                            last_control_mode = str(chosen['control_mode'])
+                        if 'intervention' in chosen:
+                            last_intervention = bool(chosen['intervention'])
+                        elif 'control_mode' in chosen:
+                            last_intervention = (last_control_mode == 'teleop')
+
                         state_updated = True
                         gap_ms = abs(cam_ts_ns - chosen['timestamp_ns']) / 1e6
                         sync_gaps_ms.append(gap_ms)
@@ -638,6 +665,12 @@ def extract_episode(episode_dir, args, source_fps = 60):
 
             # Output frame (at target FPS)
             if frame_idx % skip_factor == 0:
+                if (not getattr(args, 'keep_paused', False)
+                        and last_control_mode in ('paused', 'discarded')):
+                    skipped_paused_count += 1
+                    pbar.update(1)
+                    continue
+
                 # --- Order of operations is load-bearing -----------------
                 # 1. RGB + depth from the SAME grab(), both referred to the
                 #    LEFT view. retrieve_measure(DEPTH) is already registered
@@ -698,6 +731,8 @@ def extract_episode(episode_dir, args, source_fps = 60):
                 episode_forces.append(last_known_forces.copy())
                 episode_hand_actions.append(last_known_hand_action.copy())
                 episode_arm_actions.append(last_known_arm_action.copy())
+                episode_interventions.append(bool(last_intervention))
+                episode_control_modes.append(last_control_mode)
                 output_timestamps_ns.append(cam_ts_ns)
 
                 if not state_updated:
@@ -716,6 +751,10 @@ def extract_episode(episode_dir, args, source_fps = 60):
             pbar.update(1)
 
     cam.close()
+
+    if len(episode_states) == 0:
+        cprint("  [QA] Zero surviving frames after extraction / pause filtering.", "red")
+        return False
 
     # Save state
     states_array = np.stack(episode_states, axis=0)
@@ -755,6 +794,22 @@ def extract_episode(episode_dir, args, source_fps = 60):
             np.array(output_timestamps_ns, dtype=np.int64))
     np.save(os.path.join(episode_dir, 'sync_gaps.npy'),
             np.array(sync_gaps_ms, dtype=np.float32))
+
+    # HG-DAgger per-frame provenance (optional, only written when SVO carried control_mode/intervention)
+    if has_dagger_modes:
+        interventions_array = np.array(episode_interventions, dtype=np.bool_)
+        modes_array = np.array(episode_control_modes, dtype='<U12')
+        np.save(os.path.join(episode_dir, 'intervention.npy'), interventions_array)
+        np.save(os.path.join(episode_dir, 'control_mode.npy'), modes_array)
+        n_teleop = int(np.count_nonzero(interventions_array))
+        n_policy = int(np.count_nonzero(modes_array == 'policy'))
+        cprint(
+            f"  [DAgger] Extracted policy={n_policy}, teleop/intervention={n_teleop}, "
+            f"paused_filtered={skipped_paused_count}",
+            "cyan",
+        )
+    elif skipped_paused_count > 0:
+        cprint(f"  [DAgger] Filtered paused frames: {skipped_paused_count}", "cyan")
 
     # Sync report
     qa_report.sync_report(episode_dir, sync_gaps_ms, label="ZED-to-ROS")
@@ -932,6 +987,13 @@ def verify_episode(episode_dir, check_wrist=True, check_pc=True):
             return False
         if np.isnan(arm_actions).any() or np.isinf(arm_actions).any():
             return False
+
+    for optional_1d in ('intervention.npy', 'control_mode.npy'):
+        opt_path = os.path.join(episode_dir, optional_1d)
+        if os.path.exists(opt_path):
+            opt_arr = np.load(opt_path)
+            if len(opt_arr) != n:
+                return False
 
     # Front RGB
     front_rgb_dir = os.path.join(episode_dir, 'front_rgb')
