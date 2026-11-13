@@ -205,7 +205,7 @@ export default function App() {
           <div className="flex items-center gap-3.5 flex-wrap">
             <div className="flex items-center gap-2">
               <div className="w-2.5 h-2.5 rounded-full bg-sky-400 shadow-[0_0_10px_#38bdf8]" />
-              <span className="text-sm font-extrabold tracking-tight text-white">Robotics Workbench</span>
+              <span className="text-sm font-extrabold tracking-tight text-white">Operate</span>
               <span className="text-[11px] tabular-mono px-2 py-0.5 rounded-md bg-slate-800 text-slate-400 border border-slate-700">
                 :8790
               </span>

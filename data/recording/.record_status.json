@@ -1,0 +1,41 @@
+{
+  "mode": "mock_hg_dagger",
+  "pid": 1348792,
+  "state": "IDLE",
+  "collection": "_mock_demo",
+  "root_dir": "/home/mm/dev/il-visual-tactile/data/recording/episodes/_mock_demo",
+  "episode_idx": 0,
+  "active_episode": null,
+  "active_controller": "cartesian_motion_controller",
+  "transition_busy": false,
+  "gate_status": "idle",
+  "gate_detail": "",
+  "pause_reason": "",
+  "interventions": 0,
+  "frames_by_mode": {
+    "policy": 0,
+    "paused": 0,
+    "teleop": 0
+  },
+  "last_episode_dir": null,
+  "last_episode_status": null,
+  "preset": {
+    "collection": "folien_mitte_a_saeule",
+    "boxhoehe": "unten",
+    "bauteil": "a_saeule",
+    "position": "P1",
+    "folienlage": "L2",
+    "notes": "Pallet nominal height",
+    "updated_at": "2026-11-12T15:59:56+00:00"
+  },
+  "checks": {
+    "arm_ready": true,
+    "wrist_live": true,
+    "ft_live": true,
+    "hand_joints_live": true,
+    "hand_action_live": true,
+    "arm_action_live": true,
+    "policy_arm_action_live": true
+  },
+  "updated_at": "2026-11-13T13:15:57+00:00"
+}

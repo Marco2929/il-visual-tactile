@@ -1565,8 +1565,8 @@ def main():
         raise SystemExit(f"Could not bind ports {args.port}..{args.port + 9}")
 
     url = f"http://{args.host}:{actual_port}"
-    print(f"[Workbench] Ready on {url} (bridge port={args.bridge_port}, container={CONTAINER_NAME})", flush=True)
-    print(f"[Workbench] App mode hint: google-chrome --app={url}", flush=True)
+    print(f"[Operate] Ready on {url} (bridge port={args.bridge_port}, container={CONTAINER_NAME})", flush=True)
+    print(f"[Operate] App mode hint: google-chrome --app={url}", flush=True)
 
     if args.open_browser:
         try:
@@ -1581,7 +1581,7 @@ def main():
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
-        print("\n[Workbench] Shutting down...", flush=True)
+        print("\n[Operate] Shutting down...", flush=True)
     finally:
         srv.shutdown()
         app.shutdown()

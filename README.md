@@ -246,13 +246,13 @@ export FOLDER_NAME="box_opening_collection"
 # Teleop demonstrations (random start poses, Vive Tracker triggered)
 python data/recording/record_utils/record.py
 
-# HG-DAgger intervention recording (SVO2 + Wrist Bag, driven via Robotics Workbench or /rollout_gate_cmd)
+# HG-DAgger intervention recording (SVO2 + Wrist Bag, driven via Operate or /rollout_gate_cmd)
 python data/recording/record_utils/record_dagger.py
 ```
 
-### Robotics Workbench & Shared Conditions (`http://127.0.0.1:8790`)
+### Operate Cockpit & Shared Conditions (`http://127.0.0.1:8790`)
 
-The unified **Robotics Workbench** combines rollout evaluation, model deployment, teleop demo recording, HG-DAgger recording, and labeling in one UI (`ui/deploy/server.py`, shared store in `data/recording/record_utils/episode_store.py`):
+The unified **Operate** cockpit combines rollout evaluation, model deployment, teleop demo recording, HG-DAgger recording, and labeling in one UI (`ui/deploy/server.py`, shared store in `data/recording/record_utils/episode_store.py`):
 
 ```bash
 ./scripts/workbench.sh              # live ROS2 hardware / ros2_dev stack
@@ -437,9 +437,9 @@ Four terminals, in this order:
 The control node starts inactive: the policy runs inference continuously, but no
 motion is executed until the policy gate is opened.
 
-### Robotics Workbench (Deploy, Gate, Record, HG-DAgger & Labeling)
+### Operate (Deploy, Gate, Record, HG-DAgger & Labeling)
 
-This is the default workflow for hardware runs without switching between terminals. Launch the unified workbench (after bringing up the robot drivers and cameras) and open `http://127.0.0.1:8790`:
+This is the default workflow for hardware runs without switching between terminals. Launch Operate (after bringing up the robot drivers and cameras) and open `http://127.0.0.1:8790`:
 
 ```bash
 ./scripts/workbench.sh              # live hardware stack

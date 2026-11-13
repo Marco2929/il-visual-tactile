@@ -13,7 +13,7 @@ services:
       - ./cyclonedds.xml:/tmp/cyclonedds.xml:ro    
     entrypoint: /home/ros/ros2_ws/entrypoint.sh
     environment:
-      - ROS_DOMAIN_ID=0
+      - ROS_DOMAIN_ID=6
       - DISPLAY=${DISPLAY}
       - QT_X11_NO_MITSHM=1
       - XAUTHORITY=/tmp/.docker.xauth
@@ -33,7 +33,7 @@ services:
     ipc: host
     privileged: true
     environment:
-      - ROS_DOMAIN_ID=0
+      - ROS_DOMAIN_ID=6
       - DISPLAY=${DISPLAY}
       - QT_X11_NO_MITSHM=1
       - XAUTHORITY=/tmp/.docker.xauth
@@ -100,7 +100,7 @@ services:
       - DISPLAY=${DISPLAY}
       - QT_X11_NO_MITSHM=1
       - ROS_DISTRO=jazzy
-      - ROS_DOMAIN_ID=0
+      - ROS_DOMAIN_ID=6
       - XDG_RUNTIME_DIR=/tmp/runtime-root
     group_add:
       - dialout
@@ -130,7 +130,7 @@ services:
       - DISPLAY=${DISPLAY}
       - QT_X11_NO_MITSHM=1
       - ROS_DISTRO=jazzy
-      - ROS_DOMAIN_ID=0
+      - ROS_DOMAIN_ID=6
       - XDG_RUNTIME_DIR=/tmp/runtime-root
     group_add:
       - dialout
@@ -174,7 +174,7 @@ services:
       - /dev:/dev
     entrypoint: /sbin/ros_entrypoint.sh
     environment:
-      - ROS_DOMAIN_ID=0
+      - ROS_DOMAIN_ID=6
       - DISPLAY=${DISPLAY}
       - QT_X11_NO_MITSHM=1
       - XAUTHORITY=/tmp/.docker.xauth
@@ -202,7 +202,7 @@ services:
     shm_size: '16gb'
     privileged: true
     environment:
-      - ROS_DOMAIN_ID=0
+      - ROS_DOMAIN_ID=6
       - DISPLAY=${DISPLAY}
       - QT_X11_NO_MITSHM=1
       - XAUTHORITY=/tmp/.docker.xauth
@@ -241,7 +241,7 @@ services:
     shm_size: '16gb'
     privileged: true
     environment:
-      - ROS_DOMAIN_ID=0
+      - ROS_DOMAIN_ID=6
       - DISPLAY=${DISPLAY}
       - QT_X11_NO_MITSHM=1
       - XAUTHORITY=/tmp/.docker.xauth

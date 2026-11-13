@@ -1,0 +1,11 @@
+{
+  "t": 1794575757.461585,
+  "state": "IDLE",
+  "gate_status": "idle",
+  "gate_detail": "",
+  "progress": 0.0,
+  "state_id": 0,
+  "state_name": "APPROACH",
+  "ee_z": 0.23,
+  "hand_open_zero": false
+}
