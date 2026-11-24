@@ -1,20 +1,29 @@
-"""Dataset uploader — pushes built LeRobot datasets to the Prehensio data server."""
+"""Dataset uploader — pushes built LeRobot datasets to the Prehensio NAS / data server."""
 
 import os
 import sys
+import shutil
+import socket
 import subprocess
 from pathlib import Path
 from datetime import datetime
 from typing import Dict, Any, Optional, Union
-from termcolor import cprint
+
+try:
+    from termcolor import cprint
+except ImportError:
+    def cprint(text: str, *_args, **_kwargs) -> None:  # type: ignore[misc]
+        print(text, flush=True)
 
 
 def _find_env_file() -> Optional[Path]:
     """Locate dataset_server.env across container and host paths."""
     candidates = [
+        Path("/ros2_ws/data/datasets/configs/dataset_server.env"),
         Path("/ros2_ws/data/configs/dataset_server.env"),
         Path(__file__).resolve().parents[1] / "configs" / "dataset_server.env",
         Path.cwd() / "configs" / "dataset_server.env",
+        Path.cwd() / "data" / "datasets" / "configs" / "dataset_server.env",
         Path.cwd() / "data" / "configs" / "dataset_server.env",
     ]
     for cand in candidates:
@@ -64,12 +73,13 @@ def resolve_push_config(raw_cfg: Union[bool, Dict[str, Any], None], env_path: Op
     env = load_server_env(env_path)
     default_enabled = env.get("DATASET_SERVER_ENABLED", "false").lower() in ("true", "1", "yes")
 
-    # Base defaults
+    # Base defaults (aligned with dev/recording Transport: SERVER=local uses mounted NAS)
+    default_root = f"/mnt/nas/execution/{socket.gethostname()}"
     config: Dict[str, Any] = {
         "enabled": False,
-        "server": env.get("DATASET_SERVER", "192.168.50.44"),
+        "server": env.get("DATASET_SERVER", "local"),
         "user": env.get("DATASET_SERVER_USER", "dataset_server"),
-        "remote_root": env.get("DATASET_SERVER_ROOT", "/data/prehensio_data"),
+        "remote_root": env.get("DATASET_SERVER_ROOT", default_root),
         "ssh_key": env.get("DATASET_SERVER_KEY", "~/.ssh/prehensio_upload"),
         "replace": env.get("DATASET_SERVER_REPLACE", "true").lower() in ("true", "1", "yes"),
         "viewer_port": int(env.get("DATASET_SERVER_VIEWER_PORT", 8080)),
@@ -118,20 +128,154 @@ def _resolve_local_dataset_dir(path_or_name: Union[str, Path]) -> Optional[Path]
     return None
 
 
+def is_cifs_mounted(mount_dir: Path) -> bool:
+    """Trigger automount (if any) and verify mount_dir is backed by a live CIFS/SMB3 mount."""
+    if not mount_dir.is_dir():
+        return False
+    # Touch directory to trigger x-systemd.automount before querying findmnt
+    try:
+        os.listdir(mount_dir)
+    except OSError:
+        return False
+    res = subprocess.run(
+        ["findmnt", "-n", "-o", "FSTYPE", "--target", str(mount_dir)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        return False
+    fstypes = {line.strip().lower() for line in res.stdout.splitlines() if line.strip()}
+    return bool(fstypes & {"cifs", "smb3"})
+
+
+def _upload_local(
+    resolved_dir: Path,
+    name: str,
+    remote_root: str,
+    replace: bool,
+    require_mount: Optional[bool] = None,
+) -> bool:
+    """Upload a LeRobot dataset directly to a mounted NAS/local path (no SSH).
+
+    Mirrors dev/recording/deploy/ingest_client.py local Transport:
+      1. Verify destination mount is live (prevents writing to local SSD if NAS is unmounted).
+      2. Rsync into incoming_builds/.partial/<name> (CIFS-safe flags).
+      3. Verify checksums (rsync -rnc).
+      4. Optionally back up existing datasets/<name> -> datasets_replaced/<name>.<ts>.
+      5. Atomic rename into datasets/<name>.
+    """
+    root = Path(remote_root)
+    if require_mount is None:
+        env_flag = os.environ.get("DATASET_SERVER_REQUIRE_MOUNT")
+        if env_flag is not None:
+            require_mount = env_flag.lower() in ("true", "1", "yes")
+        else:
+            require_mount = str(root).startswith("/mnt/")
+
+    # Guard against writing to an unmounted local mountpoint on root disk
+    if require_mount:
+        mount_target = root if root.is_mount() else root.parent
+        if not is_cifs_mounted(mount_target):
+            cprint(
+                f"❌ '{mount_target}' is not a live CIFS/SMB mount — refusing to write to local disk.",
+                "red",
+            )
+            return False
+
+    # Require the mount parent (e.g. /mnt/nas/execution) to exist before creating <hostname>
+    if not root.exists():
+        if not root.parent.is_dir():
+            cprint(f"❌ NAS mount parent '{root.parent}' does not exist or is not mounted.", "red")
+            return False
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            cprint(f"❌ Cannot create target root '{root}': {e}", "red")
+            return False
+
+    cprint(f"\n🚀 Syncing LeRobot dataset '{name}' to {root} ...", "cyan", attrs=["bold"])
+
+    dataset_dir = root / "datasets" / name
+    partial_dir = root / "incoming_builds" / ".partial" / name
+    replaced_dir = root / "datasets_replaced"
+
+    if dataset_dir.exists() and not replace:
+        cprint(
+            f"❌ '{dataset_dir}' already exists on NAS.\n"
+            f"   Set replace: true (or DATASET_SERVER_REPLACE=true) to replace.",
+            "red",
+        )
+        return False
+
+    # Clean and prepare staging dir
+    if partial_dir.exists():
+        shutil.rmtree(partial_dir, ignore_errors=True)
+    partial_dir.mkdir(parents=True, exist_ok=True)
+
+    # CIFS-safe rsync (avoid chmod/chown failures on SMB mounts)
+    rsync_cmd = [
+        "rsync",
+        "-rtv",
+        "--partial",
+        "--delete",
+        "--no-perms",
+        "--no-owner",
+        "--no-group",
+        f"{resolved_dir}/",
+        f"{partial_dir}/",
+    ]
+    cprint(f"⏳ Syncing files to {partial_dir} ...", "cyan")
+    sync_res = subprocess.run(rsync_cmd, text=True)
+    if sync_res.returncode != 0:
+        cprint(f"❌ rsync transfer failed (exit {sync_res.returncode})", "red")
+        return False
+
+    # Checksum verification
+    verify_cmd = [
+        "rsync",
+        "-rnc",
+        "--itemize-changes",
+        "--no-perms",
+        "--no-owner",
+        "--no-group",
+        f"{resolved_dir}/",
+        f"{partial_dir}/",
+    ]
+    v_res = subprocess.run(verify_cmd, capture_output=True, text=True)
+    diff = v_res.stdout.strip()
+    if diff:
+        cprint(f"❌ Checksum verification failed; differences detected:\n{diff}", "red")
+        return False
+
+    # Backup existing dataset if replacing
+    if dataset_dir.exists():
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup_dir = replaced_dir / f"{name}.{timestamp}"
+        cprint(f"📦 Existing dataset found on NAS; moving to {backup_dir} ...", "yellow")
+        replaced_dir.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(dataset_dir), str(backup_dir))
+
+    # Atomic move into datasets/
+    cprint("🔄 Activating dataset on NAS ...", "cyan")
+    (root / "datasets").mkdir(parents=True, exist_ok=True)
+    partial_dir.rename(dataset_dir)
+
+    cprint(f"✅ Successfully uploaded: {dataset_dir}\n", "green", attrs=["bold"])
+    return True
+
+
 def upload_dataset(
     local_dataset_dir: Union[str, Path],
     config: Optional[Dict[str, Any]] = None,
     dataset_name: Optional[str] = None,
 ) -> bool:
-    """Upload a LeRobot dataset to the remote Prehensio visualization server.
+    """Upload a LeRobot dataset to the NAS mount (server='local') or remote SSH server.
 
     Steps:
       1. Verify local LeRobot structure (meta/info.json).
-      2. Verify SSH connection to remote server.
-      3. Handle remote collision: if datasets/<name> exists, replace or abort.
-      4. Rsync to remote incoming_builds/<name>.
-      5. Checksum verification (rsync -anc).
-      6. Atomic remote move into datasets/<name>.
+      2. If server is 'local' (or empty): sync directly to mounted NAS path.
+      3. Otherwise: legacy SSH + rsync transfer.
     """
     if config is None:
         config = resolve_push_config(True)
@@ -145,17 +289,21 @@ def upload_dataset(
         cprint(f"❌ Invalid LeRobot dataset: '{local_dataset_dir}' (meta/info.json missing)", "red")
         return False
 
-    # Ensure files are readable by rsync and the web server
+    name = dataset_name or resolved_dir.name
+    server = str(config.get("server", "local")).strip()
+    remote_root = config["remote_root"]
+    replace = config.get("replace", True)
+
+    if server in ("", "local"):
+        return _upload_local(resolved_dir, name, remote_root, replace)
+
+    # Ensure files are readable by rsync and the web server (SSH mode)
     try:
         subprocess.run(["chmod", "-R", "a+rX", str(resolved_dir)], check=False)
     except Exception:
         pass
 
-    name = dataset_name or resolved_dir.name
-    server = config["server"]
     user = config["user"]
-    remote_root = config["remote_root"]
-    replace = config.get("replace", True)
     viewer_port = config.get("viewer_port", 8080)
 
     # Resolve SSH key

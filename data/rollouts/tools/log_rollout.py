@@ -56,7 +56,7 @@ from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPo
 from geometry_msgs.msg import PoseStamped
 from sensor_msgs.msg import JointState, PointCloud2
 from sensor_msgs_py import point_cloud2
-from std_msgs.msg import Bool, Float64MultiArray, String
+from std_msgs.msg import Bool, Float32MultiArray, Float64MultiArray, String
 
 # Mirrors deploy.py: ARM_JOINT_NAMES + FULL_HAND_JOINTS, finger-major. The
 # order matters because a snapshot is only written once every one of these is
@@ -177,6 +177,14 @@ class RolloutLogger(Node):
         self.pc_times = []
         self.pc_warned = False
 
+        # Policy internal embeddings from /policy_embedding (deploy.py and
+        # deploy_relative.py). Stored per rollout in embeddings.npz so Behavior
+        # Graphs can consume them directly without offline re-inference.
+        self.emb_layers = {}
+        self.emb_times = []
+        self.emb_anchors = []
+        self.emb_warned = False
+
         # Latest value per joint, so a snapshot is only taken once all 26 are
         # known. The arm and the hand publish on /joint_states separately
         # (the dg5f driver is remapped onto it), so a single message never
@@ -225,6 +233,8 @@ class RolloutLogger(Node):
                                  self._status_cb, qos_std)
         self.create_subscription(Float64MultiArray, "/policy_progress",
                                  self._progress_cb, qos_std)
+        self.create_subscription(Float32MultiArray, "/policy_embedding",
+                                 self._embedding_cb, qos_std)
 
         if args.log_pc:
             # BEST_EFFORT: deploy.py publishes this on a plain depth-10
@@ -402,6 +412,9 @@ class RolloutLogger(Node):
 
         self.pc_frames = []
         self.pc_times = []
+        self.emb_layers = {}
+        self.emb_times = []
+        self.emb_anchors = []
 
         self.active = True
         self.get_logger().info(f"[REC] rollout_{self.idx:03d} started")
@@ -431,6 +444,8 @@ class RolloutLogger(Node):
             "duration_s": round(duration, 3),
             "counts": self.counts,
             "pc_frames": len(self.pc_times),
+            "embedding_frames": len(self.emb_times),
+            "embedding_layers": sorted(self.emb_layers.keys()),
             "stopped_wall": datetime.now().isoformat(),
         }
         with open(self.dir / "summary.json", "w") as f:
@@ -516,6 +531,19 @@ class RolloutLogger(Node):
                     arrays["pc_t"] = np.asarray(self.pc_times, np.float64)
 
             np.savez_compressed(self.dir / "rollout.npz", **arrays)
+
+            if self.emb_times and self.emb_layers:
+                emb_arrays = {
+                    "emb_t": np.asarray(self.emb_times, np.float64),
+                    "emb_anchors": np.asarray(self.emb_anchors, np.int64),
+                }
+                for layer_name, vecs in sorted(self.emb_layers.items()):
+                    if len(vecs) == len(self.emb_times):
+                        shapes = {v.shape for v in vecs}
+                        if len(shapes) == 1:
+                            emb_arrays[layer_name] = np.stack(vecs, axis=0).astype(np.float32)
+                if len(emb_arrays) > 2:
+                    np.savez_compressed(self.dir / "embeddings.npz", **emb_arrays)
         except Exception as e:
             # A failed convenience export must not cost the jsonl, which is
             # already on disk and complete.
@@ -631,6 +659,39 @@ class RolloutLogger(Node):
             self._write("events", {"t": round(self._rel(), 4),
                                    "type": "progress",
                                    "value": float(msg.data[0])})
+
+    def _embedding_cb(self, msg: Float32MultiArray):
+        if not self.active or not msg.data or not msg.layout.dim:
+            return
+        try:
+            data = np.asarray(msg.data, dtype=np.float32)
+            offset = 0
+            anchor = -1
+            parsed = {}
+            for dim in msg.layout.dim:
+                sz = int(dim.size)
+                if offset + sz > data.size:
+                    raise ValueError(
+                        f"embedding payload truncated at {dim.label} "
+                        f"({offset}+{sz} > {data.size})")
+                chunk = data[offset:offset + sz]
+                offset += sz
+                if dim.label == "anchor_step" and sz >= 1:
+                    anchor = int(round(float(chunk[0])))
+                elif sz > 0:
+                    parsed[str(dim.label)] = chunk.copy()
+            if not parsed:
+                return
+            self.emb_times.append(round(self._rel(), 4))
+            self.emb_anchors.append(anchor)
+            for k, v in parsed.items():
+                self.emb_layers.setdefault(k, []).append(v)
+        except Exception as e:
+            if not self.emb_warned:
+                self.emb_warned = True
+                self.get_logger().warn(
+                    f"could not parse /policy_embedding ({e}); embeddings "
+                    f"may be incomplete for this rollout.")
 
     def _gate_cmd_cb(self, msg: String):
         text = (msg.data or "").strip()

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { apiGet, apiPost } from './api'
+import { BehaviorGraphsTab } from './components/BehaviorGraphsTab'
 import { DaggerTab } from './components/DaggerTab'
 import { DeployTab } from './components/DeployTab'
 import { LiveMonitorTab } from './components/LiveMonitorTab'
@@ -7,7 +8,7 @@ import { RecordDemosTab } from './components/RecordDemosTab'
 import { UnifiedLabelingTab } from './components/UnifiedLabelingTab'
 import { AppStateResponse, ConfigResponse, DeployFormState, RecordingPreset } from './types'
 
-type TabId = 'live' | 'deploy' | 'record' | 'dagger' | 'label'
+type TabId = 'live' | 'deploy' | 'record' | 'dagger' | 'label' | 'graphs'
 
 export default function App() {
   const [tab, setTab] = useState<TabId>('live')
@@ -224,6 +225,7 @@ export default function App() {
                   ['record', 'Record Demos'],
                   ['dagger', 'HG-DAgger'],
                   ['label', 'Labeling'],
+                  ['graphs', 'Behavior Graphs'],
                 ] as const
               ).map(([id, label]) => (
                 <button
@@ -365,6 +367,12 @@ export default function App() {
             onRefreshConfig={loadConfig}
             onToast={showToast}
             theme={theme}
+          />
+        )}
+        {tab === 'graphs' && (
+          <BehaviorGraphsTab
+            defaultGroup={deployForm.loggerLabel}
+            onToast={showToast}
           />
         )}
       </main>

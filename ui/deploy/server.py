@@ -50,6 +50,13 @@ MODELS_ROOT = REPO_ROOT / "data" / "training" / "models"
 ROLLOUT_TOOLS_DIR = REPO_ROOT / "data" / "rollouts" / "tools"
 ROLLOUTS_RUNS_ROOT = REPO_ROOT / "data" / "rollouts" / "runs"
 
+BG_REPO_DIR = REPO_ROOT / "third_party" / "behavior_graphs"
+BG_VENV_PYTHON = BG_REPO_DIR / ".venv" / "bin" / "python"
+BG_DATA_ROOT = REPO_ROOT / "data" / "rollouts" / "behavior_graphs"
+BG_EXPORT_SCRIPT = ROLLOUT_TOOLS_DIR / "export_behavior_graph.py"
+BG_LAUNCHER = REPO_ROOT / "scripts" / "behavior_graphs.sh"
+BG_VIEWER_PORT = int(os.environ.get("BEHAVIOR_GRAPHS_PORT", "8793"))
+
 if str(ROLLOUT_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(ROLLOUT_TOOLS_DIR))
 import annotate_rollouts as ar  # noqa: E402
@@ -289,7 +296,8 @@ class ManagedDockerProcess:
     def start(self, bash_cmd: str, meta: Optional[Dict[str, Any]] = None, as_host_user: bool = False, host_cmd: Optional[List[str]] = None) -> Dict[str, Any]:
         if self.is_running():
             self.stop()
-        self._reap_pidfile()
+        if host_cmd is None:
+            self._reap_pidfile()
 
         self.is_host = host_cmd is not None
         if host_cmd is not None:
@@ -819,6 +827,60 @@ def save_rollout_label(group: str, rollout_name: str, payload: Dict[str, Any]) -
     return {"ok": True, "outcome": merged, "group_data": list_rollouts_in_group(group)}
 
 
+def scan_behavior_graphs_status() -> Dict[str, Any]:
+    """Summarize exported rollout collections & built Behavior Graph runs."""
+    groups_out = []
+    for g in list_rollout_groups():
+        name = g["name"]
+        src_dir = ROLLOUTS_RUNS_ROOT / name
+        emb_count = 0
+        if src_dir.is_dir():
+            for rd in src_dir.iterdir():
+                if rd.is_dir() and rd.name.startswith("rollout_") and (rd / "embeddings.npz").is_file():
+                    emb_count += 1
+
+        exp_dir = BG_DATA_ROOT / "rollouts" / name
+        meta_path = exp_dir / "episodes" / "metadata.yaml"
+        exported = meta_path.is_file()
+        exported_layers: List[str] = []
+        exported_videos = 0
+        if exported:
+            emb_dir = exp_dir / "policy_embeddings"
+            if emb_dir.is_dir():
+                exported_layers = sorted(p.stem for p in emb_dir.glob("*.npz"))
+            media_dir = exp_dir / "media" / "wrist"
+            if media_dir.is_dir():
+                exported_videos = len(list(media_dir.glob("*.mp4")))
+
+        runs_out = []
+        runs_parent = BG_DATA_ROOT / "runs" / name
+        if runs_parent.is_dir():
+            for run_d in sorted(runs_parent.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+                if run_d.is_dir() and (run_d / "graph.json").is_file():
+                    runs_out.append({
+                        "name": run_d.name,
+                        "path": str(run_d),
+                        "mtime": run_d.stat().st_mtime,
+                    })
+
+        groups_out.append({
+            **g,
+            "online_embeddings_count": emb_count,
+            "exported": exported,
+            "exported_layers": exported_layers,
+            "exported_videos": exported_videos,
+            "built_runs": runs_out,
+        })
+
+    return {
+        "venv_ready": BG_VENV_PYTHON.is_file(),
+        "viewer_port": BG_VIEWER_PORT,
+        "viewer_url": f"http://127.0.0.1:{BG_VIEWER_PORT}",
+        "data_root": str(BG_DATA_ROOT),
+        "groups": groups_out,
+    }
+
+
 class WorkbenchApp:
     def __init__(self, bridge_port: int = 8791):
         self.session_token = secrets.token_urlsafe(24)
@@ -830,6 +892,8 @@ class WorkbenchApp:
             "logger": ManagedDockerProcess("logger"),
             "recorder": ManagedDockerProcess("recorder"),
             "dagger": ManagedDockerProcess("dagger"),
+            "bg_build": ManagedDockerProcess("bg_build"),
+            "bg_viewer": ManagedDockerProcess("bg_viewer"),
         }
         self._gate_lock = threading.Lock()
         self.last_stop_ms: Optional[float] = None
@@ -856,11 +920,70 @@ class WorkbenchApp:
         self.procs["bridge"].start(cmd, {"port": self.bridge_port})
 
     def shutdown(self):
-        for slot in ("recorder", "dagger", "logger", "policy", "bridge"):
+        for slot in ("bg_build", "bg_viewer", "recorder", "dagger", "logger", "policy", "bridge"):
             try:
                 self.procs[slot].stop(timeout_s=2.5)
             except Exception:
                 pass
+
+    def start_bg_build(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        if not BG_VENV_PYTHON.is_file():
+            return {"ok": False, "error": f"Behavior Graphs venv not found at {BG_VENV_PYTHON}"}
+        group = str(body.get("group") or "").strip()
+        if not group or "/" in group or ".." in group or not (ROLLOUTS_RUNS_ROOT / group).is_dir():
+            return {"ok": False, "error": f"Rollout group not found: {group!r}"}
+        feature_mode = str(body.get("feature_mode") or "auto").strip()
+        if feature_mode not in ("auto", "policy_embedding", "dino_patch", "dino_pooled", "state", "state_action"):
+            return {"ok": False, "error": f"Invalid feature_mode: {feature_mode!r}"}
+        k = max(2, min(40, int(body.get("k", 8))))
+        window_width = max(1, min(30, int(body.get("window_width", 5))))
+        window_stride = max(1, min(15, int(body.get("window_stride", 2))))
+        layer = str(body.get("layer") or "").strip()
+        export_video = bool(body.get("export_video", True))
+        overwrite_video = bool(body.get("overwrite_video", False))
+
+        cmd = [
+            str(BG_VENV_PYTHON),
+            "-u",
+            str(BG_EXPORT_SCRIPT),
+            "--group", group,
+            "--build",
+            "--feature-mode", feature_mode,
+            "--k", str(k),
+            "--window-width", str(window_width),
+            "--window-stride", str(window_stride),
+        ]
+        if layer:
+            cmd += ["--layer", layer]
+        if not export_video:
+            cmd.append("--no-video")
+        if overwrite_video:
+            cmd.append("--overwrite-video")
+
+        st = self.procs["bg_build"].start(
+            "",
+            {"group": group, "feature_mode": feature_mode, "k": k, "window_width": window_width},
+            host_cmd=cmd,
+        )
+        return {"ok": True, "process": st}
+
+    def start_bg_viewer(self) -> Dict[str, Any]:
+        if not BG_VENV_PYTHON.is_file():
+            return {"ok": False, "error": f"Behavior Graphs venv not found at {BG_VENV_PYTHON}"}
+        if not BG_LAUNCHER.is_file():
+            return {"ok": False, "error": f"Launcher script not found at {BG_LAUNCHER}"}
+        if self.procs["bg_viewer"].is_running():
+            return {
+                "ok": True,
+                "process": self.procs["bg_viewer"].status(),
+                "url": f"http://127.0.0.1:{BG_VIEWER_PORT}",
+            }
+        st = self.procs["bg_viewer"].start(
+            "",
+            {"port": BG_VIEWER_PORT, "url": f"http://127.0.0.1:{BG_VIEWER_PORT}"},
+            host_cmd=["bash", str(BG_LAUNCHER)],
+        )
+        return {"ok": True, "process": st, "url": f"http://127.0.0.1:{BG_VIEWER_PORT}"}
 
     def start_policy(self, body: Dict[str, Any]) -> Dict[str, Any]:
         mode = str(body.get("mode") or "deploy_relative").strip()
@@ -1337,6 +1460,15 @@ def make_handler(app: WorkbenchApp):
                 self._send_json(200, app.procs[slot].logs_since(since))
                 return
 
+            if path == "/api/behavior_graphs/status":
+                self._send_json(200, {
+                    "ok": True,
+                    **scan_behavior_graphs_status(),
+                    "build_process": app.procs["bg_build"].status(),
+                    "viewer_process": app.procs["bg_viewer"].status(),
+                })
+                return
+
             if path == "/api/rollouts/groups":
                 self._send_json(200, {"ok": True, "groups": list_rollout_groups()})
                 return
@@ -1498,6 +1630,21 @@ def make_handler(app: WorkbenchApp):
             if path == "/api/dagger/cmd":
                 res = app.send_dagger_cmd(body)
                 self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if path == "/api/behavior_graphs/build":
+                res = app.start_bg_build(body)
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if path == "/api/behavior_graphs/viewer/start":
+                res = app.start_bg_viewer()
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if path == "/api/behavior_graphs/viewer/stop":
+                st = app.procs["bg_viewer"].stop()
+                self._send_json(200, {"ok": True, "process": st})
                 return
 
             if path.startswith("/api/collections/") and path.endswith("/label"):

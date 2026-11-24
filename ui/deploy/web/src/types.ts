@@ -252,7 +252,7 @@ export interface TelemetryState {
 export interface AppStateResponse {
   ok: boolean
   mock_mode?: boolean
-  processes: Record<'bridge' | 'policy' | 'logger' | 'recorder' | 'dagger', ProcessStatus>
+  processes: Record<'bridge' | 'policy' | 'logger' | 'recorder' | 'dagger' | 'bg_build' | 'bg_viewer', ProcessStatus>
   last_stop_ms: number | null
   last_gate_action: string | null
   ros: TelemetryState
@@ -362,4 +362,29 @@ export interface RolloutDetailResponse {
     progress: Array<{ t: number; progress: number }>
     status_events: Array<{ t: number; value: string }>
   }
+}
+
+export interface BehaviorGraphRunItem {
+  name: string
+  path: string
+  mtime: number
+}
+
+export interface BehaviorGraphGroupStatus extends RolloutGroupSummary {
+  online_embeddings_count: number
+  exported: boolean
+  exported_layers: string[]
+  exported_videos: number
+  built_runs: BehaviorGraphRunItem[]
+}
+
+export interface BehaviorGraphsStatusResponse {
+  ok: boolean
+  venv_ready: boolean
+  viewer_port: number
+  viewer_url: string
+  data_root: string
+  groups: BehaviorGraphGroupStatus[]
+  build_process: ProcessStatus
+  viewer_process: ProcessStatus
 }

@@ -45,6 +45,7 @@ data/rollouts/analysis/progress_evals/
 
 # Third-Party Caches & separate Repos
 third_party/ManiFlow_Policy/third_party/pytorch3d/
+third_party/behavior_graphs/
 third_party/_archive/flex-pi/
 third_party/_archive/mimic-video/
 third_party/_archive/patch_policy/

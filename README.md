@@ -550,6 +550,23 @@ kinematics with `--no-pinch`.
 rerun - < data/rollouts/analysis/reports/r010.rrd
 ```
 
+### Behavior Graphs (Rollout Failure & Flywheel Analysis)
+
+Both `deploy.py` and `deploy_relative.py` automatically publish internal DiTX embeddings (`dit_last_hidden`, `cond_context`, `state_cond`) on `/policy_embedding` after each action chunk (disable via `--no-publish-embeddings`), and `log_rollout.py` records them into each rollout's `embeddings.npz`.
+
+To export a rollout group into the canonical Behavior Graphs layout (`data/rollouts/behavior_graphs/`), build a graph, and explore it interactively:
+
+```bash
+# Export rollouts (state, actions, wrist MP4s, and online DiTX embeddings if present) + build graph
+third_party/behavior_graphs/.venv/bin/python data/rollouts/tools/export_behavior_graph.py \
+  --group foil_lifting_relative_e40 --build --k 8
+
+# Launch the interactive Behavior Graphs Streamlit viewer (http://127.0.0.1:8793)
+./scripts/behavior_graphs.sh
+```
+
+The same build and viewer controls are also available directly inside the **Operate** cockpit (`http://127.0.0.1:8790` → **Behavior Graphs** tab). For legacy rollouts without online embeddings, `--feature-mode auto` uses `state_action` (or `dino_patch` once `uv sync --extra viz --extra dino --extra droid` is installed inside `third_party/behavior_graphs`).
+
 ---
 
 ## 9. Documentation and Experiments
