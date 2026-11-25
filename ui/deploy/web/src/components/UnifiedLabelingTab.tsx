@@ -53,6 +53,7 @@ export const UnifiedLabelingTab: React.FC<Props> = ({
     notes: '',
   })
   const [saving, setSaving] = useState(false)
+  const [confirmDiscard, setConfirmDiscard] = useState(false)
 
   const loadCollections = useCallback(async () => {
     try {
@@ -129,8 +130,11 @@ export const UnifiedLabelingTab: React.FC<Props> = ({
   }, [subTab, collection]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
+    setConfirmDiscard(false)
     if (subTab === 'episodes' && collection && selectedEp && episodesState.col === collection && episodesState.list.some((e) => e.name === selectedEp)) {
       loadEpDetail(collection, selectedEp)
+    } else if (!selectedEp) {
+      setEpDetail(null)
     }
   }, [subTab, collection, selectedEp, episodesState, loadEpDetail])
 
@@ -167,6 +171,35 @@ export const UnifiedLabelingTab: React.FC<Props> = ({
       setSelectedEp(res.episode)
       await loadEpDetail(collection, res.episode)
       onToast(`Saved labels for ${res.episode}`)
+    } catch (e) {
+      onToast((e as Error).message, true)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const discardEpisode = async () => {
+    if (!collection || !selectedEp) return
+    setSaving(true)
+    try {
+      const discardedName = selectedEp
+      const res = await apiPost<{
+        ok: boolean
+        discarded: string
+        collection_data: { episodes: EpisodeListItem[] }
+      }>(
+        `/api/collections/${encodeURIComponent(collection)}/episodes/${encodeURIComponent(discardedName)}/discard`,
+        {},
+      )
+      setConfirmDiscard(false)
+      setEpisodesState({ col: collection, list: res.collection_data.episodes })
+      const next =
+        res.collection_data.episodes.find((e) => !e.complete_labels) ||
+        res.collection_data.episodes[0]
+      setSelectedEp(next?.name || '')
+      if (!next) setEpDetail(null)
+      onToast(`Discarded ${discardedName}`)
+      loadCollections()
     } catch (e) {
       onToast((e as Error).message, true)
     } finally {
@@ -391,7 +424,38 @@ export const UnifiedLabelingTab: React.FC<Props> = ({
                       onToast={onToast}
                     />
 
-                    <div className="flex justify-end pt-1">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <div>
+                        {!confirmDiscard ? (
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={() => setConfirmDiscard(true)}
+                            className="px-3 py-2 rounded-xl text-xs font-bold bg-rose-950/70 hover:bg-rose-800/80 border border-rose-700/70 text-rose-200 cursor-pointer disabled:opacity-50"
+                          >
+                            Discard
+                          </button>
+                        ) : (
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={discardEpisode}
+                              className="px-3 py-2 rounded-xl text-xs font-extrabold bg-rose-600 hover:bg-rose-500 text-white shadow cursor-pointer disabled:opacity-50"
+                            >
+                              Confirm Discard ({selectedEp})
+                            </button>
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() => setConfirmDiscard(false)}
+                              className="px-2.5 py-2 rounded-xl text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        )}
+                      </div>
                       <button
                         type="button"
                         disabled={saving}

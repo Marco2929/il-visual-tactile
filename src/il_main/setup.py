@@ -24,6 +24,7 @@ install_requires=['setuptools', 'scipy', 'numpy', 'dex-retargeting'],
     entry_points={
         'console_scripts': [
             'teleop_ur = il_main.teleop_ur:main',
+            'teleop_ur_cartesian = il_main.teleop_ur_cartesian:main',
             'teleop_inspire = il_main.teleop_inspire:main',
             'teleop_inspire_r1 = il_main.teleop_inspire_r1:main',
             'record = il_main.record:main',

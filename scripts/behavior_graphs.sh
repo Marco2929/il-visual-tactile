@@ -10,7 +10,7 @@ PORT="${BEHAVIOR_GRAPHS_PORT:-8793}"
 
 if [[ ! -x "${BG_PY}" ]]; then
   echo "[error] Behavior Graphs venv not found at ${BG_PY}" >&2
-  echo "        Run: (cd ${BG_DIR} && uv sync --extra viz --extra dino --extra droid)" >&2
+  echo "        Run: (cd ${BG_DIR} && uv sync --extra viz --extra droid && uv pip install torch timm zstandard)" >&2
   exit 1
 fi
 
@@ -28,4 +28,6 @@ exec "${BG_PY}" -m streamlit run apps/demo/Home.py \
   --server.address 127.0.0.1 \
   --server.port "${PORT}" \
   --server.headless true \
+  --server.enableCORS false \
+  --server.enableXsrfProtection false \
   --browser.gatherUsageStats false

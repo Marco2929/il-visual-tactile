@@ -222,6 +222,7 @@ class TesolloCartesianExecutor(Node):
         self._start_target_pose: Optional[np.ndarray] = None
         self._current_pos_name: Optional[str] = None
         self._current_pos_height: str = "mitte"
+        self._hand_open_deadline: float = 0.0
 
         # --- Subscribers ---
         self.create_subscription(
@@ -296,6 +297,7 @@ class TesolloCartesianExecutor(Node):
         if msg.data and not self.policy_active:
             self._approaching_start_pos = False
             self._start_target_pose = None
+            self._hand_open_deadline = 0.0
             self.policy_active = True
             self.pose_smoother.reset()
             self.hand_smoother.reset()
@@ -383,9 +385,21 @@ class TesolloCartesianExecutor(Node):
 
         pos_code = pos_str.upper() if pos_str.upper() in POSITIONEN else pos_str
         pos_lbl = POSITIONEN.get(pos_code, pos_code)
+        target_pos_name = f"{pos_code} ({pos_lbl})"
+
+        # workbench_ros_bridge repeats start/goto 3x within ~30 ms against
+        # volatile drops; avoid restarting the 2.5s hand trajectory each time.
+        if (
+            self._approaching_start_pos
+            and self._current_pos_name == target_pos_name
+            and self._current_pos_height == height_str
+            and self._rollout_auto_activate == auto_activate
+            and time.monotonic() < self._hand_open_deadline
+        ):
+            return
 
         self._start_target_pose = target_pose
-        self._current_pos_name = f"{pos_code} ({pos_lbl})"
+        self._current_pos_name = target_pos_name
         self._current_pos_height = height_str
         self._rollout_auto_activate = auto_activate
         self._approaching_start_pos = True
@@ -395,10 +409,12 @@ class TesolloCartesianExecutor(Node):
         self.hand_smoother.reset()
         self._last_pose = self._read_current_pose()
 
-        # Open all hand joints to 0.0 rad smoothly while the arm moves to start pose.
+        # Open all hand joints to 0.0 rad smoothly while the arm moves to start pose,
+        # and wait at least HAND_OPEN_DURATION_S before activating the policy.
         self._publish_hand_pose(np.zeros(HAND_DIM, dtype=np.float64), HAND_OPEN_DURATION_S)
         self._last_hand_deg = np.zeros(HAND_DIM, dtype=np.float64)
         self._hand_initialised = True
+        self._hand_open_deadline = time.monotonic() + HAND_OPEN_DURATION_S
 
         mode_lbl = "start" if auto_activate else "goto"
         self.get_logger().info(
@@ -414,6 +430,7 @@ class TesolloCartesianExecutor(Node):
     def _deactivate(self, reason: str):
         self._approaching_start_pos = False
         self._start_target_pose = None
+        self._hand_open_deadline = 0.0
         self.policy_active = False
         self.schedule.flush()
         self.pose_smoother.reset()
@@ -487,9 +504,22 @@ class TesolloCartesianExecutor(Node):
             dist = float(np.linalg.norm(gap))
 
             if dist < APPROACH_DONE_M:
-                # Target start position reached!
+                remaining_hand_s = self._hand_open_deadline - time.monotonic()
+                if remaining_hand_s > 0.0:
+                    if self._validate_cartesian(self._start_target_pose):
+                        self._publish_target_pose(self._start_target_pose)
+                        self._last_pose = self._start_target_pose.copy()
+                    self.get_logger().info(
+                        f"[RolloutGate] Start pose reached; waiting {remaining_hand_s:.1f}s "
+                        f"for hand to finish opening...",
+                        throttle_duration_sec=1.0)
+                    self._publish_rollout_status("moving", f"hand:{remaining_hand_s:.1f}s")
+                    return
+
+                # Target start position reached AND hand open duration elapsed!
                 self._approaching_start_pos = False
                 self._start_target_pose = None
+                self._hand_open_deadline = 0.0
                 self._approaching = True
                 self._last_pose = self._read_current_pose()
                 if self._rollout_auto_activate:

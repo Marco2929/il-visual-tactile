@@ -26,6 +26,7 @@ import os
 import pathlib
 import re
 import secrets
+import shutil
 import signal
 import socketserver
 import struct
@@ -827,9 +828,81 @@ def save_rollout_label(group: str, rollout_name: str, payload: Dict[str, Any]) -
     return {"ok": True, "outcome": merged, "group_data": list_rollouts_in_group(group)}
 
 
-def scan_behavior_graphs_status() -> Dict[str, Any]:
+def discard_rollout(group: str, rollout_name: str) -> Dict[str, Any]:
+    gdir = (ROLLOUTS_RUNS_ROOT / group).resolve()
+    rdir = (gdir / rollout_name).resolve()
+    base = ROLLOUTS_RUNS_ROOT.resolve()
+    if (
+        not rdir.is_dir()
+        or base not in rdir.parents
+        or rdir.parent != gdir
+        or not rollout_name.startswith("rollout_")
+    ):
+        return {"ok": False, "error": f"Unknown rollout: {group}/{rollout_name}"}
+
+    try:
+        shutil.rmtree(rdir)
+    except PermissionError:
+        c_rdir = f"/ros2_ws/data/rollouts/runs/{group}/{rollout_name}"
+        subprocess.run(
+            ["docker", "exec", CONTAINER_NAME, "rm", "-rf", c_rdir],
+            check=True,
+            timeout=15.0,
+        )
+    except OSError as exc:
+        return {"ok": False, "error": f"Failed to discard rollout: {exc}"}
+
+    try:
+        ar.rebuild(gdir, group)
+    except PermissionError:
+        subprocess.run(
+            [
+                "docker", "exec", CONTAINER_NAME, "/usr/bin/python3",
+                "/ros2_ws/data/rollouts/tools/annotate_rollouts.py",
+                "--ckpt", group, "--rebuild",
+            ],
+            check=False,
+            timeout=15.0,
+        )
+    except Exception:
+        pass
+
+    return {"ok": True, "discarded": rollout_name, "group_data": list_rollouts_in_group(group)}
+
+
+def _bg_dinov3_ready() -> bool:
+    """Fast check whether torch + timm are available for DINOv3 extraction."""
+    lib_dir = BG_REPO_DIR / ".venv" / "lib"
+    if lib_dir.is_dir():
+        for sp in lib_dir.glob("python*/site-packages"):
+            if (sp / "torch").is_dir() and (sp / "timm").is_dir():
+                return True
+    has_timm_site = (BG_REPO_DIR / ".dinov3_site" / "timm").is_dir()
+    lerobot_lib = pathlib.Path.home() / "venvs" / "lerobot" / "lib"
+    if lerobot_lib.is_dir():
+        for sp in lerobot_lib.glob("python*/site-packages"):
+            if (sp / "torch").is_dir() and (has_timm_site or (sp / "timm").is_dir()):
+                return True
+    return False
+
+
+def _bg_viewer_http_ready(port: int = BG_VIEWER_PORT) -> bool:
+    """Return True only once Streamlit's /_stcore/health actually answers 200 OK."""
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/_stcore/health", method="GET")
+        with urllib.request.urlopen(req, timeout=0.3) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+_BG_BAKED_VISION_LAYERS = frozenset({"dinov3", "dinov3_patch", "dinov3_pooled", "dino_patch", "dino_pooled"})
+
+
+def scan_behavior_graphs_status(check_viewer_health: bool = False) -> Dict[str, Any]:
     """Summarize exported rollout collections & built Behavior Graph runs."""
     groups_out = []
+    total_built_runs = 0
     for g in list_rollout_groups():
         name = g["name"]
         src_dir = ROLLOUTS_RUNS_ROOT / name
@@ -862,6 +935,7 @@ def scan_behavior_graphs_status() -> Dict[str, Any]:
                         "path": str(run_d),
                         "mtime": run_d.stat().st_mtime,
                     })
+        total_built_runs += len(runs_out)
 
         groups_out.append({
             **g,
@@ -874,8 +948,11 @@ def scan_behavior_graphs_status() -> Dict[str, Any]:
 
     return {
         "venv_ready": BG_VENV_PYTHON.is_file(),
+        "dinov3_ready": _bg_dinov3_ready(),
+        "total_built_runs": total_built_runs,
         "viewer_port": BG_VIEWER_PORT,
         "viewer_url": f"http://127.0.0.1:{BG_VIEWER_PORT}",
+        "viewer_ready": _bg_viewer_http_ready() if check_viewer_health else False,
         "data_root": str(BG_DATA_ROOT),
         "groups": groups_out,
     }
@@ -933,8 +1010,48 @@ class WorkbenchApp:
         if not group or "/" in group or ".." in group or not (ROLLOUTS_RUNS_ROOT / group).is_dir():
             return {"ok": False, "error": f"Rollout group not found: {group!r}"}
         feature_mode = str(body.get("feature_mode") or "auto").strip()
-        if feature_mode not in ("auto", "policy_embedding", "dino_patch", "dino_pooled", "state", "state_action"):
+        allowed_modes = (
+            "auto",
+            "policy_embedding",
+            "dinov3_patch",
+            "state_dinov3",
+            "dinov3_pooled",
+            "dino_patch",
+            "dino_pooled",
+            "state",
+            "state_action",
+        )
+        if feature_mode not in allowed_modes:
             return {"ok": False, "error": f"Invalid feature_mode: {feature_mode!r}"}
+
+        # Fail fast before spawning export if requested feature source is unavailable
+        if feature_mode == "policy_embedding":
+            src_dir = ROLLOUTS_RUNS_ROOT / group
+            has_online = any(
+                rd.is_dir() and rd.name.startswith("rollout_") and (rd / "embeddings.npz").is_file()
+                for rd in src_dir.iterdir()
+            )
+            emb_dir = BG_DATA_ROOT / "rollouts" / group / "policy_embeddings"
+            has_exported_online = emb_dir.is_dir() and any(
+                p.stem not in _BG_BAKED_VISION_LAYERS for p in emb_dir.glob("*.npz")
+            )
+            if not has_online and not has_exported_online:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"'{group}' hat keine Online-DiTX-Embeddings (Legacy-Rollout ohne embeddings.npz). "
+                        "Bitte 'DINOv3 2×2 Patch Grid', 'State + DINOv3' oder 'Proprioception + Actions' wählen."
+                    ),
+                }
+        if feature_mode in ("dinov3_patch", "state_dinov3", "dinov3_pooled", "dino_patch", "dino_pooled"):
+            if not _bg_dinov3_ready():
+                return {
+                    "ok": False,
+                    "error": (
+                        "DINOv3 benötigt torch + timm in third_party/behavior_graphs/.venv "
+                        "(uv pip install --python third_party/behavior_graphs/.venv/bin/python torch timm)."
+                    ),
+                }
         k = max(2, min(40, int(body.get("k", 8))))
         window_width = max(1, min(30, int(body.get("window_width", 5))))
         window_stride = max(1, min(15, int(body.get("window_stride", 2))))
@@ -972,6 +1089,12 @@ class WorkbenchApp:
             return {"ok": False, "error": f"Behavior Graphs venv not found at {BG_VENV_PYTHON}"}
         if not BG_LAUNCHER.is_file():
             return {"ok": False, "error": f"Launcher script not found at {BG_LAUNCHER}"}
+        status = scan_behavior_graphs_status(check_viewer_health=False)
+        if status["total_built_runs"] == 0:
+            return {
+                "ok": False,
+                "error": "Noch kein Behavior Graph gebaut — bitte zuerst 'Export & Build Graph' ausführen.",
+            }
         if self.procs["bg_viewer"].is_running():
             return {
                 "ok": True,
@@ -1461,11 +1584,12 @@ def make_handler(app: WorkbenchApp):
                 return
 
             if path == "/api/behavior_graphs/status":
+                viewer_st = app.procs["bg_viewer"].status()
                 self._send_json(200, {
                     "ok": True,
-                    **scan_behavior_graphs_status(),
+                    **scan_behavior_graphs_status(check_viewer_health=bool(viewer_st.get("running"))),
                     "build_process": app.procs["bg_build"].status(),
-                    "viewer_process": app.procs["bg_viewer"].status(),
+                    "viewer_process": viewer_st,
                 })
                 return
 
@@ -1582,6 +1706,13 @@ def make_handler(app: WorkbenchApp):
                     self._send_json(200 if res.get("ok") else 400, res)
                     return
 
+            if path.startswith("/api/rollouts/") and path.endswith("/discard"):
+                parts = [urllib.parse.unquote(p) for p in path[len("/api/rollouts/"):-len("/discard")].split("/") if p]
+                if len(parts) == 2 and not any(p in ("..", ".") for p in parts):
+                    res = discard_rollout(parts[0], parts[1])
+                    self._send_json(200 if res.get("ok") else 400, res)
+                    return
+
             if path == "/api/record/preset":
                 preset = el.write_active_preset(body)
                 derived = el.derive_slot_fields(
@@ -1651,6 +1782,13 @@ def make_handler(app: WorkbenchApp):
                 parts = [urllib.parse.unquote(p) for p in path[len("/api/collections/"): -len("/label")].split("/") if p]
                 if len(parts) == 3 and parts[1] == "episodes" and not any(p in ("..", ".") for p in parts):
                     res = es.save_episode_label(parts[0], parts[2], body)
+                    self._send_json(200 if res.get("ok") else 400, res)
+                    return
+
+            if path.startswith("/api/collections/") and path.endswith("/discard"):
+                parts = [urllib.parse.unquote(p) for p in path[len("/api/collections/"): -len("/discard")].split("/") if p]
+                if len(parts) == 3 and parts[1] == "episodes" and not any(p in ("..", ".") for p in parts):
+                    res = es.discard_episode(parts[0], parts[2])
                     self._send_json(200 if res.get("ok") else 400, res)
                     return
 

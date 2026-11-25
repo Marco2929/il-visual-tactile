@@ -49,7 +49,7 @@ workers:
     no_in_memory: false
   monty3:
     display_name: Monty3 (Gopal)
-    enabled: false
+    enabled: true
     type: ssh
     connection: ethernet
     target: monty3
@@ -80,4 +80,14 @@ workers:
     output_dir: /home/monty2/training_ws/data/outputs
     cleanup_remote_after_sync: true
 disconnected_workers: {}
-jobs: []
+jobs:
+- id: 0031_abs_wrist_pc_inv_ctrl
+  alg: maniflow_multimodal_policy
+  task: foil_lifting_wrist_recorded_action
+  dataset: foil_lifting_box_inv_ctrl.zarr
+  extra_args: ''
+  seed: 0
+  status: running
+  worker: local_pc
+  started_at: '2026-11-25 20:43:35'
+  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261125_204335_0031_abs_wrist_pc_inv_ctrl_local_pc.log

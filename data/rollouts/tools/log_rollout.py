@@ -739,6 +739,13 @@ class RolloutLogger(Node):
                     "height": bits[1].lower(),
                     "start_mode": "rollout_gate",
                 }
+        elif text.startswith("active|") or text == "active":
+            if not self.active:
+                self._start()
+        elif text.startswith("inactive|") or text == "inactive":
+            if self.active:
+                reason = "policy_done" if "DONE" in text.upper() else "gate_closed"
+                self._stop(reason)
 
     def _condition_cb(self, msg: String):
         try:

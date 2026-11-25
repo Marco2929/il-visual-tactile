@@ -1,9 +1,9 @@
 {
   "collection": "folien_mitte_a_saeule",
-  "boxhoehe": "unten",
-  "bauteil": "a_saeule",
+  "boxhoehe": "oben",
+  "bauteil": "b_saeule",
   "position": "P1",
   "folienlage": "L2",
   "notes": "Pallet nominal height",
-  "updated_at": "2026-11-12T15:59:56+00:00"
+  "updated_at": "2026-11-25T18:52:10+00:00"
 }

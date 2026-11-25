@@ -46,7 +46,9 @@ from std_msgs.msg import Float64MultiArray, Bool, Int32
 from service_interfaces.msg import SetAngle1
 from tf2_ros import Buffer, TransformListener
 
-sys.path.insert(0, "/ros2_ws/data/record_utils")
+for _p in ("/ros2_ws/data/recording/record_utils", "/ros2_ws/data/record_utils"):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
 from camera_info import workspace
 
 # ---------------------------------------------------------------------------

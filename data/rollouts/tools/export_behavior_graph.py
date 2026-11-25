@@ -21,10 +21,10 @@ Usage (run with the behavior_graphs venv):
         data/rollouts/tools/export_behavior_graph.py \
         --group foil_lifting_relative_e40 --build
 
-    # Export & build with frozen DINOv2 patch features (no policy embeddings needed)
+    # Export & build with frozen DINOv3 patch features (no policy embeddings needed)
     third_party/behavior_graphs/.venv/bin/python \
         data/rollouts/tools/export_behavior_graph.py \
-        --group foil_lifting_relative_e40 --build --feature-mode dino_patch --k 8
+        --group foil_lifting_relative_e40 --build --feature-mode dinov3_patch --k 8
 """
 from __future__ import annotations
 
@@ -47,6 +47,34 @@ DEFAULT_RUNS_SRC = ROLLOUTS_ROOT / "runs"
 DEFAULT_BG_DATA_ROOT = ROLLOUTS_ROOT / "behavior_graphs"
 BG_REPO_DIR = REPO_ROOT / "third_party" / "behavior_graphs"
 BG_VENV_PYTHON = BG_REPO_DIR / ".venv" / "bin" / "python"
+DINOV3_SITE_DIR = BG_REPO_DIR / ".dinov3_site"
+DEFAULT_DINOV3_MODEL = "vit_small_patch16_dinov3.lvd1689m"
+BAKED_VISION_LAYERS = frozenset({"dinov3", "dinov3_patch", "dinov3_pooled", "dino_patch", "dino_pooled"})
+
+
+def _find_dinov3_runner() -> tuple[pathlib.Path | None, pathlib.Path | None]:
+    """Return (python_bin, extra_site_dir) capable of running torch + timm for DINOv3."""
+    if importlib.util.find_spec("torch") is not None and importlib.util.find_spec("timm") is not None:
+        return pathlib.Path(sys.executable), None
+
+    candidates: list[pathlib.Path] = []
+    env_py = os.environ.get("DINOV3_PYTHON", "").strip()
+    if env_py:
+        candidates.append(pathlib.Path(env_py))
+    candidates.append(pathlib.Path.home() / "venvs" / "lerobot" / "bin" / "python")
+
+    has_timm_site = (DINOV3_SITE_DIR / "timm").is_dir()
+    for py in candidates:
+        if not py.is_file():
+            continue
+        venv_root = py.parent.parent
+        has_torch = any((sp / "torch").is_dir() for sp in (venv_root / "lib").glob("python*/site-packages"))
+        has_timm = has_timm_site or any(
+            (sp / "timm").is_dir() for sp in (venv_root / "lib").glob("python*/site-packages")
+        )
+        if has_torch and has_timm:
+            return py, (DINOV3_SITE_DIR if has_timm_site else None)
+    return None, None
 
 # Import existing rollout loader & MCAP wrist decoder (no ROS dependency)
 if str(ROLLOUTS_ROOT) not in sys.path:
@@ -450,6 +478,216 @@ def export_group(
     }
 
 
+def _frame_for_step(step: int, num_steps: int, num_frames: int) -> int:
+    """Proportional frame alignment matching behavior_graphs VisionBackboneFeatures."""
+    if num_frames <= 1 or num_steps <= 1:
+        return 0
+    idx = int(step * (num_frames / num_steps))
+    return min(max(idx, 0), num_frames - 1)
+
+
+def _decode_video_frames_resized(
+    mp4_path: pathlib.Path,
+    wanted_indices: list[int],
+    image_size: int,
+) -> dict[int, np.ndarray]:
+    """Decode only the needed frame indices from *mp4_path* and resize to image_size^2."""
+    import av
+    from PIL import Image
+
+    needed = set(wanted_indices)
+    max_needed = max(needed) if needed else -1
+    decoded: dict[int, np.ndarray] = {}
+    last_rgb: np.ndarray | None = None
+
+    with av.open(str(mp4_path)) as container:
+        stream = container.streams.video[0]
+        for idx, frame in enumerate(container.decode(stream)):
+            if idx in needed:
+                rgb = frame.to_ndarray(format="rgb24")
+                resized = np.asarray(
+                    Image.fromarray(rgb).resize((image_size, image_size), Image.BICUBIC),
+                    dtype=np.uint8,
+                )
+                decoded[idx] = resized
+                last_rgb = resized
+            elif idx > max_needed and len(decoded) == len(needed):
+                break
+            else:
+                # Keep track of last decoded frame only if needed for truncated clips
+                if idx == max_needed:
+                    rgb = frame.to_ndarray(format="rgb24")
+                    last_rgb = np.asarray(
+                        Image.fromarray(rgb).resize((image_size, image_size), Image.BICUBIC),
+                        dtype=np.uint8,
+                    )
+
+    if len(decoded) < len(needed):
+        if last_rgb is None:
+            raise RuntimeError(f"Decoded 0 frames from {mp4_path}")
+        for idx in needed:
+            if idx not in decoded:
+                decoded[idx] = last_rgb
+    return decoded
+
+
+def _count_video_frames(mp4_path: pathlib.Path) -> int:
+    """Return total frame count of *mp4_path* via PyAV."""
+    import av
+
+    with av.open(str(mp4_path)) as container:
+        stream = container.streams.video[0]
+        if stream.frames and stream.frames > 0:
+            return int(stream.frames)
+        return sum(1 for _ in container.decode(stream))
+
+
+def _bake_dinov3_layer(
+    rollout_dir: pathlib.Path,
+    layer_name: str,
+    *,
+    pooling: str = "grid",
+    grid: int = 2,
+    model_name: str = DEFAULT_DINOV3_MODEL,
+    image_size: int = 224,
+    batch_size: int = 64,
+    overwrite: bool = False,
+) -> pathlib.Path:
+    """Embed wrist MP4 videos with frozen DINOv3 (timm) and save to policy_embeddings/<layer_name>.npz."""
+    emb_dir = rollout_dir / "policy_embeddings"
+    out_npz = emb_dir / f"{layer_name}.npz"
+    if out_npz.is_file() and not overwrite:
+        return out_npz
+
+    try:
+        import timm
+        import torch
+    except ImportError:
+        runner_py, extra_site = _find_dinov3_runner()
+        if runner_py is None or runner_py.resolve() == pathlib.Path(sys.executable).resolve():
+            raise RuntimeError(
+                "DINOv3 feature extraction requires 'torch' and 'timm'. "
+                "Install with: uv pip install --target third_party/behavior_graphs/.dinov3_site --no-deps timm"
+            )
+        sub_env = os.environ.copy()
+        if extra_site is not None:
+            sub_env["PYTHONPATH"] = f"{extra_site}:{sub_env.get('PYTHONPATH', '')}".rstrip(":")
+        sub_cmd = [
+            str(runner_py),
+            "-u",
+            str(pathlib.Path(__file__).resolve()),
+            "--extract-dinov3-only", str(rollout_dir),
+            "--dinov3-layer", layer_name,
+            "--dinov3-pooling", pooling,
+            "--dinov3-grid", str(int(grid)),
+            "--dinov3-model", model_name,
+            "--dinov3-image-size", str(int(image_size)),
+        ]
+        if overwrite:
+            sub_cmd.append("--overwrite-dinov3")
+        print(f"[build] Delegating DINOv3 extraction to {runner_py}...")
+        subprocess.run(sub_cmd, env=sub_env, check=True)
+        return out_npz
+
+    meta_path = rollout_dir / "episodes" / "metadata.yaml"
+    meta_doc = yaml.safe_load(meta_path.read_text(encoding="utf-8"))
+    episodes = meta_doc.get("episodes", [])
+    media_dir = rollout_dir / "media" / "wrist"
+
+    # Resolve one wrist clip per episode up front
+    ep_clips: list[tuple[int, int, pathlib.Path]] = []
+    for ep in episodes:
+        ep_idx = int(ep["index"])
+        ep_len = int(ep["length"])
+        matches = sorted(media_dir.glob(f"ep{ep_idx:04d}_*.mp4"))
+        if not matches:
+            raise FileNotFoundError(
+                f"Missing wrist MP4 for episode {ep_idx} under {media_dir}. "
+                "Re-export with Wrist MP4 enabled."
+            )
+        ep_clips.append((ep_idx, ep_len, matches[0]))
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"[build] Loading frozen DINOv3 ({model_name}) on {device} (image_size={image_size}, pooling={pooling})...")
+    model = timm.create_model(
+        model_name,
+        pretrained=True,
+        num_classes=0,
+        dynamic_img_size=True,
+    ).to(device).eval()
+
+    data_cfg = timm.data.resolve_model_data_config(model)
+    mean = np.asarray(data_cfg.get("mean", (0.485, 0.456, 0.406)), dtype=np.float32).reshape(1, 3, 1, 1)
+    std = np.asarray(data_cfg.get("std", (0.229, 0.224, 0.225)), dtype=np.float32).reshape(1, 3, 1, 1)
+
+    patch_size_raw = getattr(getattr(model, "patch_embed", None), "patch_size", 16)
+    patch_size = int(patch_size_raw[0] if isinstance(patch_size_raw, (tuple, list)) else patch_size_raw)
+    if image_size % patch_size != 0:
+        raise ValueError(f"image_size={image_size} is not divisible by DINOv3 patch_size={patch_size}")
+    patch_grid = image_size // patch_size
+    num_patches = patch_grid * patch_grid
+    embed_dim = int(getattr(model, "num_features", getattr(model, "embed_dim", 384)))
+    out_dim = (grid * grid * embed_dim) if pooling == "grid" else embed_dim
+
+    total_steps = sum(ep_len for _, ep_len, _ in ep_clips)
+    features = np.zeros((total_steps, out_dim), dtype=np.float32)
+
+    batch_frames: list[np.ndarray] = []
+    batch_rows: list[list[int]] = []
+
+    def flush() -> None:
+        if not batch_frames:
+            return
+        arr = np.ascontiguousarray(np.stack(batch_frames).transpose(0, 3, 1, 2), dtype=np.float32)
+        arr /= 255.0
+        arr -= mean
+        arr /= std
+        x = torch.from_numpy(arr).to(device)
+        with torch.inference_mode():
+            tokens = model.forward_features(x)
+            prefix = tokens.shape[1] - num_patches
+            if prefix < 0:
+                raise RuntimeError(
+                    f"DINOv3 returned {tokens.shape[1]} tokens, expected at least {num_patches}"
+                )
+            patches = tokens[:, prefix:, :]
+            if pooling == "grid":
+                bsz, _, dim = patches.shape
+                maps = patches.transpose(1, 2).reshape(bsz, dim, patch_grid, patch_grid)
+                pooled = torch.nn.functional.adaptive_avg_pool2d(maps, (grid, grid))
+                vecs = pooled.permute(0, 2, 3, 1).reshape(bsz, -1)
+            else:
+                vecs = patches.mean(dim=1)
+            vecs_np = vecs.float().cpu().numpy()
+        for vec, targets in zip(vecs_np, batch_rows):
+            features[targets] = vec
+        batch_frames.clear()
+        batch_rows.clear()
+
+    row_offset = 0
+    for ep_idx, ep_len, clip_path in ep_clips:
+        num_frames = _count_video_frames(clip_path)
+        frame_to_rows: dict[int, list[int]] = {}
+        for step in range(ep_len):
+            f_idx = _frame_for_step(step, ep_len, num_frames)
+            frame_to_rows.setdefault(f_idx, []).append(row_offset + step)
+        decoded = _decode_video_frames_resized(clip_path, sorted(frame_to_rows.keys()), image_size)
+        for f_idx in sorted(frame_to_rows.keys()):
+            batch_frames.append(decoded[f_idx])
+            batch_rows.append(frame_to_rows[f_idx])
+            if len(batch_frames) >= batch_size:
+                flush()
+        row_offset += ep_len
+    flush()
+
+    emb_dir.mkdir(parents=True, exist_ok=True)
+    tmp_npz = emb_dir / f".{layer_name}.tmp.npz"
+    np.savez_compressed(tmp_npz, embeddings=features)
+    tmp_npz.replace(out_npz)
+    print(f"[build] Baked DINOv3 layer '{layer_name}' -> {out_npz} (shape={features.shape})")
+    return out_npz
+
+
 def _select_feature_mode(
     rollout_dir: pathlib.Path,
     requested_mode: str,
@@ -458,48 +696,61 @@ def _select_feature_mode(
     """Resolve feature mode + hydra overrides for `behavior_graphs.pipeline.run`."""
     emb_dir = rollout_dir / "policy_embeddings"
     available_layers = sorted(p.stem for p in emb_dir.glob("*.npz")) if emb_dir.is_dir() else []
+    online_layers = [l for l in available_layers if l not in BAKED_VISION_LAYERS]
     media_wrist = rollout_dir / "media" / "wrist"
     has_videos = media_wrist.is_dir() and any(media_wrist.glob("*.mp4"))
 
-    mode = requested_mode
+    # Normalize legacy DINOv2 aliases to DINOv3
+    mode = {
+        "dino_patch": "dinov3_patch",
+        "dino_pooled": "dinov3_pooled",
+    }.get(requested_mode, requested_mode)
+
     if mode == "auto":
-        has_dino_deps = (
-            importlib.util.find_spec("torch") is not None
-            and importlib.util.find_spec("transformers") is not None
-        )
-        if "dit_last_hidden" in available_layers:
+        has_dinov3_deps = _find_dinov3_runner()[0] is not None
+        if "dit_last_hidden" in online_layers:
             mode = "policy_embedding"
             requested_layer = requested_layer or "dit_last_hidden"
-        elif available_layers:
+        elif online_layers:
             mode = "policy_embedding"
-            requested_layer = requested_layer or available_layers[0]
-        elif has_videos and has_dino_deps:
-            mode = "dino_patch"
+            requested_layer = requested_layer or online_layers[0]
+        elif has_videos and has_dinov3_deps:
+            mode = "dinov3_patch"
         else:
             mode = "state_action"
 
     if mode == "policy_embedding":
         layer = requested_layer or (
-            "dit_last_hidden" if "dit_last_hidden" in available_layers
-            else (available_layers[0] if available_layers else None)
+            "dit_last_hidden" if "dit_last_hidden" in online_layers
+            else (online_layers[0] if online_layers else None)
         )
         if not layer:
             raise RuntimeError(
-                f"feature-mode=policy_embedding requested, but no layers found in {emb_dir}. "
-                f"Use --feature-mode dino_patch or state_action for legacy rollouts."
+                f"feature-mode=policy_embedding requested, but no online DiTX embedding layers were found in {emb_dir}. "
+                f"Legacy rollouts do not have embeddings.npz — use --feature-mode dinov3_patch, state_dinov3, or state_action."
             )
         return f"emb_{layer}", [
             "pipeline/features@features=policy_embedding",
             f"features.layer={layer}",
         ]
-    if mode == "dino_patch":
-        if not has_videos:
-            raise RuntimeError(f"feature-mode=dino_patch requires MP4 videos under {media_wrist}")
-        return "dino_patch", ["pipeline/features@features=dino_patch"]
-    if mode == "dino_pooled":
-        if not has_videos:
-            raise RuntimeError(f"feature-mode=dino_pooled requires MP4 videos under {media_wrist}")
-        return "dino_pooled", ["pipeline/features@features=dino_pooled"]
+    if mode == "dinov3_patch":
+        if not has_videos and not (emb_dir / "dinov3_patch.npz").is_file():
+            raise RuntimeError(f"feature-mode=dinov3_patch requires Wrist MP4 videos under {media_wrist}")
+        return "dinov3_patch", [
+            "pipeline/features@features=policy_embedding",
+            "features.layer=dinov3_patch",
+        ]
+    if mode == "state_dinov3":
+        if not has_videos and not (emb_dir / "dinov3_patch.npz").is_file() and not (emb_dir / "dinov3.npz").is_file():
+            raise RuntimeError(f"feature-mode=state_dinov3 requires Wrist MP4 videos under {media_wrist}")
+        return "state_dinov3", ["pipeline/features@features=state_dinov3"]
+    if mode == "dinov3_pooled":
+        if not has_videos and not (emb_dir / "dinov3_pooled.npz").is_file():
+            raise RuntimeError(f"feature-mode=dinov3_pooled requires Wrist MP4 videos under {media_wrist}")
+        return "dinov3_pooled", [
+            "pipeline/features@features=policy_embedding",
+            "features.layer=dinov3_pooled",
+        ]
     if mode == "state":
         return "state", ["pipeline/features@features=state"]
     if mode == "state_action":
@@ -519,7 +770,8 @@ def build_graph(
     episode_norm: str = "none",
     n_neighbors: int = 15,
     sticky_lambda: float = 2.0,
-    bake_dino_layer: bool = True,
+    dinov3_model: str = DEFAULT_DINOV3_MODEL,
+    dinov3_image_size: int = 224,
 ) -> pathlib.Path:
     """Run `behavior_graphs.pipeline.run` and save artifacts under `<bg_data_root>/runs/<group>/<tag>`."""
     python_bin = str(BG_VENV_PYTHON) if BG_VENV_PYTHON.is_file() else sys.executable
@@ -533,25 +785,31 @@ def build_graph(
     env["DATA_PATH"] = str(bg_data_root)
     env["PYTHONPATH"] = f"{BG_REPO_DIR / 'src'}:{env.get('PYTHONPATH', '')}".rstrip(":")
 
-    # If using dino_patch / dino_pooled and bake_dino_layer is True, also materialize
-    # it into policy_embeddings/<mode>.npz once so subsequent K-sweeps & demo pickers
-    # need zero GPU time.
-    if bake_dino_layer and tag_prefix in ("dino_patch", "dino_pooled"):
-        baked_npz = rollout_dir / "policy_embeddings" / f"{tag_prefix}.npz"
-        if not baked_npz.is_file():
-            print(f"[build] Baking {tag_prefix} features into {baked_npz} (one-time GPU pass)...")
-            extract_cmd = [
-                python_bin,
-                str(BG_REPO_DIR / "scripts" / "utils" / "extract_video_features.py"),
-                f"rollout_dir={rollout_dir}",
-                f"pipeline/features@features={tag_prefix}",
-                f"layer={tag_prefix}",
-            ]
-            subprocess.run(extract_cmd, cwd=str(BG_REPO_DIR), env=env, check=True)
-        feat_overrides = [
-            "pipeline/features@features=policy_embedding",
-            f"features.layer={tag_prefix}",
-        ]
+    # Materialize frozen DINOv3 features once into policy_embeddings/<layer>.npz so
+    # subsequent K-sweeps and demo pickers need zero GPU time.
+    if tag_prefix in ("dinov3_patch", "state_dinov3"):
+        patch_npz = _bake_dinov3_layer(
+            rollout_dir,
+            "dinov3_patch",
+            pooling="grid",
+            grid=2,
+            model_name=dinov3_model,
+            image_size=dinov3_image_size,
+        )
+        if tag_prefix == "state_dinov3":
+            # configs/pipeline/features/state_dinov3.yaml reads layer 'dinov3'
+            alias_npz = rollout_dir / "policy_embeddings" / "dinov3.npz"
+            if not alias_npz.exists():
+                alias_npz.symlink_to(patch_npz.name)
+    elif tag_prefix == "dinov3_pooled":
+        _bake_dinov3_layer(
+            rollout_dir,
+            "dinov3_pooled",
+            pooling="mean",
+            grid=1,
+            model_name=dinov3_model,
+            image_size=dinov3_image_size,
+        )
 
     run_tag = f"{tag_prefix}_k{int(k)}_w{int(window_width)}"
     run_out_dir = bg_data_root / "runs" / group / run_tag
@@ -599,10 +857,30 @@ def main() -> None:
     ap.add_argument("--build", action="store_true",
                     help="Run behavior_graphs.pipeline.run after exporting")
     ap.add_argument("--feature-mode", default="auto",
-                    choices=("auto", "policy_embedding", "dino_patch", "dino_pooled", "state", "state_action"),
+                    choices=(
+                        "auto",
+                        "policy_embedding",
+                        "dinov3_patch",
+                        "state_dinov3",
+                        "dinov3_pooled",
+                        "dino_patch",
+                        "dino_pooled",
+                        "state",
+                        "state_action",
+                    ),
                     help="Feature source for graph construction (default: auto)")
     ap.add_argument("--layer", default=None,
                     help="Specific policy_embeddings layer name (e.g. dit_last_hidden, cond_context)")
+    ap.add_argument("--dinov3-model", default=DEFAULT_DINOV3_MODEL,
+                    help=f"timm DINOv3 model name (default: {DEFAULT_DINOV3_MODEL})")
+    ap.add_argument("--dinov3-image-size", type=int, default=224,
+                    help="Input resolution for DINOv3 patch extraction (default: 224)")
+    ap.add_argument("--extract-dinov3-only", type=pathlib.Path, default=None,
+                    help=argparse.SUPPRESS)
+    ap.add_argument("--dinov3-layer", default="dinov3_patch", help=argparse.SUPPRESS)
+    ap.add_argument("--dinov3-pooling", default="grid", help=argparse.SUPPRESS)
+    ap.add_argument("--dinov3-grid", type=int, default=2, help=argparse.SUPPRESS)
+    ap.add_argument("--overwrite-dinov3", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--k", type=int, default=8, help="Number of behavior clusters K (default: 8)")
     ap.add_argument("--window-width", type=int, default=5, help="Sliding window width (default: 5)")
     ap.add_argument("--window-stride", type=int, default=2, help="Sliding window stride (default: 2)")
@@ -611,6 +889,18 @@ def main() -> None:
                     choices=("none", "episode_center", "episode_zscore", "episode_rank"))
     ap.add_argument("--sticky-lambda", type=float, default=2.0)
     args = ap.parse_args()
+
+    if args.extract_dinov3_only is not None:
+        _bake_dinov3_layer(
+            args.extract_dinov3_only,
+            args.dinov3_layer,
+            pooling=args.dinov3_pooling,
+            grid=args.dinov3_grid,
+            model_name=args.dinov3_model,
+            image_size=args.dinov3_image_size,
+            overwrite=args.overwrite_dinov3,
+        )
+        return
 
     if args.all:
         groups = sorted(
@@ -648,6 +938,8 @@ def main() -> None:
                 episode_norm=args.episode_norm,
                 n_neighbors=args.n_neighbors,
                 sticky_lambda=args.sticky_lambda,
+                dinov3_model=args.dinov3_model,
+                dinov3_image_size=args.dinov3_image_size,
             )
 
 

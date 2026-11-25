@@ -1,15 +1,170 @@
 # Curated Checkpoints & Progress Heads for the Stage 3 & 4 Deployment Workbench.
-# You can add/edit entries here anytime (reload the UI tab to pick up changes).
-# All other trained runs under data/training/models/{baselines,ablation}/ are also
-# auto-discovered by the Workbench scanner.
+# Geordnet nach Rollout-Priorität aus docs/rollouts.md & docs/experiments.md:
+#   1. Tier 2 — Top-Kandidaten (inkl. Absolut-Basis 0014 ohne recorded_action + 0015 mit recorded_action)
+#   2. Tier 1 — Kontroll- & Modalitäts-Ablationen (306 Ep., box_recorded_action.zarr)
+#   3. Alt    — Pre-Box-Läufe & historische Referenzen (252 Ep., foil_lifting_wrist_tesollo.zarr)
+#
+# Änderungen werden im Deploy-Tab sofort per "Reload YAML" übernommen.
 
 defaults:
   rollout_root: data/rollouts/runs
   progress_head: prg_0008_mt_sqrt_inv
 
 checkpoints:
+  # =========================================================================
+  # TIER 2 — TOP-KANDIDATEN & DATENSATZ-VERGLEICH (306 Ep. Box-Datensatz)
+  # =========================================================================
+  - id: 0029_rel_wrist_height_delta_to4
+    name: "[Tier 2 · #1 Sieger] 0029 · Relativ · Wrist + Δz · To=4 (Exp 3)"
+    mode: deploy_relative
+    run_dir: /ros2_ws/data/training/models/ablation/abl_rel_wrist_height_delta_to4-ablation/abl_rel_wrist_height_delta_to4-0029_rel_wrist_height_delta_to4_seed0
+    ckpt_file: epoch=0060-val_action_mse=0.030649
+    default_label: 0029_rel_wrist_height_delta_to4_e60
+    inference_steps: 10
+    use_progress: true
+    progress_head: prg_0008_mt_sqrt_inv
+    description: "⚠️ Hand-PID: WEICH (Teleop-PID, recorded hand_action!) | Input: Wrist-RGB + 1D-Δz (keine PC), To=4 (150 ms), state_history=true | Dataset: box_recorded_action.zarr (306 Ep., a_cmd) | Idee (Exp 3): Offline-Gesamtsieger (Nahtfehler 8.13 mm, -26% vs. To=2)."
+
+  - id: 0025_rel_wrist_height_delta
+    name: "[Tier 2 · #2] 0025 · Relativ · Wrist + Δz · To=2 (Exp 2)"
+    mode: deploy_relative
+    run_dir: /ros2_ws/data/training/models/ablation/abl_rel_wrist_height_delta-ablation/abl_rel_wrist_height_delta-0025_rel_wrist_height_delta_seed0
+    ckpt_file: epoch=0060-val_action_mse=0.030753
+    default_label: 0025_rel_wrist_height_delta_e60
+    inference_steps: 10
+    use_progress: true
+    progress_head: prg_0008_mt_sqrt_inv
+    description: "⚠️ Hand-PID: WEICH (Teleop-PID, recorded hand_action!) | Input: Wrist-RGB + 1D-Δz (keine PC), To=2 (50 ms), state_history=true | Dataset: box_recorded_action.zarr (306 Ep., a_cmd) | Idee (Exp 2): Prüft Δz gegen 0022 (PC) und To=2 gegen 0029 (To=4) (Nahtfehler 10.88 mm)."
+
+  - id: 0022_rel_wrist_pc_statehist
+    name: "[Tier 2 · #3] 0022 · Relativ · Wrist + Top-PC · To=2 (Exp 1)"
+    mode: deploy_relative
+    run_dir: /ros2_ws/data/training/models/ablation/abl_rel_wrist_pc-ablation/abl_rel_wrist_pc-0022_rel_wrist_pc_statehist_seed0
+    ckpt_file: epoch=0050-val_action_mse=0.036513
+    default_label: 0022_rel_wrist_pc_statehist_e50
+    inference_steps: 10
+    use_progress: true
+    progress_head: prg_0008_mt_sqrt_inv
+    description: "⚠️ Hand-PID: WEICH (Teleop-PID, recorded hand_action!) | Input: Top-PointCloud (1024 pts) + Wrist-RGB, To=2 (50 ms), state_history=true | Dataset: box_recorded_action.zarr (306 Ep., a_cmd) | Idee (Exp 1): Relative Haupt-Baseline mit 3D-PC (Nachfolger zu 0112, Nahtfehler 10.28 mm)."
+
+  - id: 0014_abs_wrist_pc
+    name: "[Tier 2 · #4 Absolut-Basis] 0014 · Absolut · Wrist + Top-PC (s_t+1)"
+    mode: deploy
+    run_dir: /ros2_ws/data/training/models/baselines/foil_lifting_wrist-maniflow_multimodal_policy-0014_seed0
+    ckpt_file: epoch=0030-val_action_mse=0.023485
+    default_label: 0014_abs_wrist_pc_e30
+    inference_steps: 10
+    use_progress: true
+    progress_head: prg_0008_mt_sqrt_inv
+    description: "Hand-PID: Standard (next_state t+1, kein Überdrücken) | Input: Top-PointCloud + Wrist-RGB + Front-RGB, To=2 | Dataset: foil_lifting_box.zarr (306 Ep., OHNE recorded_action, s_t+1) | Absolut-Basis auf neuem Datensatz (1:1-Vergleich zu 0015)."
+
+  - id: 0015_abs_wrist_pc
+    name: "[Tier 2 · #5 Dataset-Vergleich] 0015 · Absolut · Wrist + Top-PC (a_cmd)"
+    mode: deploy
+    run_dir: /ros2_ws/data/training/models/baselines/foil_lifting_wrist_recorded_action-maniflow_multimodal_policy-0015_seed0
+    ckpt_file: epoch=0070-val_action_mse=0.038337
+    default_label: 0015_abs_wrist_pc_e70
+    inference_steps: 10
+    use_progress: true
+    progress_head: prg_0008_mt_sqrt_inv
+    description: "⚠️ Hand-PID: WEICH (Teleop-PID, recorded hand_action!) | Input: Top-PointCloud + Wrist-RGB + Front-RGB, To=2 | Dataset: box_recorded_action.zarr (306 Ep., MIT recorded_action, a_cmd) | 1:1-Gegentest zu 0014 (a_cmd vs. s_t+1)."
+
+  # =========================================================================
+  # TIER 1 — ABLATION STUDIES & KONTROLLLÄUFE (Screening, N=1)
+  # =========================================================================
+  - id: 0023_rel_wrist_only_statehist
+    name: "[Tier 1 · Ablation] 0023 · Relativ · Nur Wrist-RGB · To=2 (Exp 1)"
+    mode: deploy_relative
+    run_dir: /ros2_ws/data/training/models/ablation/abl_rel_wrist-ablation/abl_rel_wrist-0023_rel_wrist_only_statehist_seed0
+    ckpt_file: epoch=0070-val_action_mse=0.032226
+    default_label: 0023_rel_wrist_only_statehist_e70
+    inference_steps: 10
+    use_progress: true
+    progress_head: prg_0008_mt_sqrt_inv
+    description: "⚠️ Hand-PID: WEICH (Teleop-PID, recorded hand_action!) | Input: Nur Wrist-RGB (keine PC, kein Δz), To=2, state_history=true | Dataset: box_recorded_action.zarr (306 Ep., a_cmd) | Idee (Exp 1): Gegenprobe zu 0025/0022 — Z-Drift ohne Höhenanker."
+
+  - id: 0024_rel_wrist_front_statehist
+    name: "[Tier 1 · Ablation] 0024 · Relativ · Wrist + Front-RGB · To=2 (Exp 1)"
+    mode: deploy_relative
+    run_dir: /ros2_ws/data/training/models/ablation/abl_rel_wrist_front-ablation/abl_rel_wrist_front-0024_rel_wrist_front_statehist_seed0
+    ckpt_file: epoch=0070-val_action_mse=0.057283
+    default_label: 0024_rel_wrist_front_statehist_e70
+    inference_steps: 10
+    use_progress: true
+    progress_head: prg_0008_mt_sqrt_inv
+    description: "⚠️ Hand-PID: WEICH (Teleop-PID, recorded hand_action!) | Input: Wrist-RGB + Front-RGB (keine PC, kein Δz), To=2, state_history=true | Dataset: box_recorded_action.zarr (306 Ep., a_cmd) | Idee (Exp 1): Reicht 2D-Frontkamera als Höhenanker?"
+
+  - id: 0027_abs_wrist_height_delta
+    name: "[Tier 1 · Ablation] 0027 · Absolut · Wrist + Δz · To=2 (Exp 2)"
+    mode: deploy
+    run_dir: /ros2_ws/data/training/models/ablation/abl_abs_wrist_height_delta-ablation/abl_abs_wrist_height_delta-0027_abs_wrist_height_delta_seed0
+    ckpt_file: epoch=0070-val_action_mse=0.028364
+    default_label: 0027_abs_wrist_height_delta_e70
+    inference_steps: 10
+    use_progress: true
+    progress_head: prg_0008_mt_sqrt_inv
+    description: "⚠️ Hand-PID: WEICH (Teleop-PID, recorded hand_action!) | Input: Wrist-RGB + 1D-Δz (keine PC), To=2 | Dataset: box_recorded_action.zarr (306 Ep., a_cmd, Run 6. Nov) | Idee (Exp 2): Absolutes Gegenstück zu 0025."
+
+  - id: 0016_abs_wrist_only
+    name: "[Tier 1 · Ablation] 0016 · Absolut · Nur Wrist-RGB · To=2"
+    mode: deploy
+    run_dir: /ros2_ws/data/training/models/baselines/foil_lifting_wrist_recorded_action-maniflow_multimodal_policy-0016_abl_wrist_only_seed0
+    ckpt_file: epoch=0060-val_action_mse=0.026752
+    default_label: 0016_abs_wrist_only_e60
+    inference_steps: 10
+    use_progress: true
+    progress_head: prg_0008_mt_sqrt_inv
+    description: "⚠️ Hand-PID: WEICH (Teleop-PID, recorded hand_action!) | Input: Nur Wrist-RGB (keine PC, keine Front), To=2 | Dataset: box_recorded_action.zarr (306 Ep., a_cmd) | Idee: Z-Drift / Kollision bei Absolut ohne PC."
+
+  - id: 0017_abs_wrist_front
+    name: "[Tier 1 · Ablation] 0017 · Absolut · Wrist + Front-RGB · To=2"
+    mode: deploy
+    run_dir: /ros2_ws/data/training/models/baselines/foil_lifting_wrist_recorded_action-maniflow_multimodal_policy-0017_abl_wrist_front_seed0
+    ckpt_file: epoch=0070-val_action_mse=0.038920
+    default_label: 0017_abs_wrist_front_e70
+    inference_steps: 10
+    use_progress: true
+    progress_head: prg_0008_mt_sqrt_inv
+    description: "⚠️ Hand-PID: WEICH (Teleop-PID, recorded hand_action!) | Input: Wrist-RGB + Front-RGB (keine PC), To=2 | Dataset: box_recorded_action.zarr (306 Ep., a_cmd) | Idee: Mehrwert von front_rgb gegen 0016."
+
+  # =========================================================================
+  # ALT / PRE-BOX ABLATIONEN & HISTORISCHE REFERENZ-ROLLOUTS (252 Ep., wrist_tesollo.zarr)
+  # =========================================================================
+  - id: 0026_rel_wrist_height_abs
+    name: "[Alt · Exp 2b] 0026 · Relativ · Wrist + z_foil abs · To=2"
+    mode: deploy_relative
+    run_dir: /ros2_ws/data/training/models/ablation/abl_rel_wrist_height_abs-ablation/abl_rel_wrist_height_abs-0026_rel_wrist_height_abs_seed0
+    ckpt_file: epoch=0070-val_action_mse=0.025793
+    default_label: 0026_rel_wrist_height_abs_e70
+    inference_steps: 10
+    use_progress: true
+    progress_head: prg_0008_mt_sqrt_inv
+    description: "Hand-PID: Standard (next_state t+1) | Input: Wrist-RGB + absolute Folienhöhe z_foil (keine PC), To=2, state_history=true | Dataset: foil_lifting_wrist_tesollo.zarr (252 Ep., alt) | Idee (Exp 2b): Gegenhypothese z_foil statt Δz."
+
+  - id: 0028_abs_wrist_height_abs
+    name: "[Alt · Exp 2b] 0028 · Absolut · Wrist + z_foil abs · To=2"
+    mode: deploy
+    run_dir: /ros2_ws/data/training/models/ablation/abl_abs_wrist_height_abs-ablation/abl_abs_wrist_height_abs-0028_abs_wrist_height_abs_seed0
+    ckpt_file: epoch=0050-val_action_mse=0.015468
+    default_label: 0028_abs_wrist_height_abs_e50
+    inference_steps: 10
+    use_progress: true
+    progress_head: prg_0008_mt_sqrt_inv
+    description: "Hand-PID: Standard (next_state t+1) | Input: Wrist-RGB + absolute Folienhöhe z_foil (keine PC), To=2 | Dataset: foil_lifting_wrist_tesollo.zarr (252 Ep., alt) | Idee (Exp 2b): Absolutes Gegenstück zu 0026."
+
+  - id: 0030_abs_wrist_height_delta_to4
+    name: "[Alt · Exp 3] 0030 · Absolut · Wrist + Δz · To=4"
+    mode: deploy
+    run_dir: /ros2_ws/data/training/models/ablation/abl_abs_wrist_height_delta_to4-ablation/abl_abs_wrist_height_delta_to4-0030_abs_wrist_height_delta_to4_seed0
+    ckpt_file: epoch=0060-val_action_mse=0.016115
+    default_label: 0030_abs_wrist_height_delta_to4_e60
+    inference_steps: 10
+    use_progress: true
+    progress_head: prg_0008_mt_sqrt_inv
+    description: "Hand-PID: Standard (next_state t+1) | Input: Wrist-RGB + 1D-Δz (keine PC), To=4 (150 ms) | Dataset: foil_lifting_wrist_tesollo.zarr (252 Ep., alt) | Idee (Exp 3): Absolutes To=4-Gegenstück zu 0029."
+
   - id: foil_rel_0112_e40
-    name: "Foil Lifting Relative (Baseline 0112 · Ep 40)"
+    name: "[Historisch] 0112 · Relativ Baseline (Ep 40 · 23 Rollouts)"
     mode: deploy_relative
     run_dir: /ros2_ws/data/training/models/baselines/foil_lifting_relative-maniflow_multimodal_policy-0112_seed0
     ckpt_file: epoch=0040-val_action_mse=0.022836
@@ -17,21 +172,10 @@ checkpoints:
     inference_steps: 10
     use_progress: true
     progress_head: prg_0008_mt_sqrt_inv
-    description: "Haupt-Deploy-Kandidat (Relative EE + RTC, 20 Hz). Gut dokumentierte Rollout-Historie in runs/foil_lifting_relative_e40."
-
-  - id: foil_rel_0112_e70
-    name: "Foil Lifting Relative (Baseline 0112 · Ep 70)"
-    mode: deploy_relative
-    run_dir: /ros2_ws/data/training/models/baselines/foil_lifting_relative-maniflow_multimodal_policy-0112_seed0
-    ckpt_file: epoch=0070-val_action_mse=0.021276
-    default_label: foil_lifting_relative_e70
-    inference_steps: 10
-    use_progress: true
-    progress_head: prg_0008_mt_sqrt_inv
-    description: "Niedrigster val_action_mse (0.021276) im Baseline-0112-Relative-Run."
+    description: "Hand-PID: Standard (next_state t+1) | Input: Top-PC + Wrist-RGB + Front-RGB, To=2 (ohne state_history) | Dataset: foil_lifting_wrist_tesollo.zarr (252 Ep., alt) | Historische Referenz (30.4% Success in runs/foil_lifting_relative_e40)."
 
   - id: foil_abs_0113_e40
-    name: "Foil Lifting Wrist Absolute (0113 · Ep 40)"
+    name: "[Historisch] 0113 · Absolut Baseline (Ep 40 · 19 Rollouts)"
     mode: deploy
     run_dir: /ros2_ws/data/training/models/baselines/foil_lifting_wrist-maniflow_multimodal_policy-0113_seed0
     ckpt_file: epoch=0040-val_action_mse=9.478029
@@ -39,59 +183,4 @@ checkpoints:
     inference_steps: 10
     use_progress: true
     progress_head: prg_0008_mt_sqrt_inv
-    description: "Standard-Absolute-Policy (deploy.py Default)."
-
-  - id: foil_abs_0014_e30
-    name: "Foil Lifting Wrist Absolute (0014 · Ep 30)"
-    mode: deploy
-    run_dir: /ros2_ws/data/training/models/baselines/foil_lifting_wrist-maniflow_multimodal_policy-0014_seed0
-    ckpt_file: epoch=0030-val_action_mse=0.023485
-    default_label: foil_lifting_wrist_0014_e30
-    inference_steps: 10
-    use_progress: true
-    progress_head: prg_0008_mt_sqrt_inv
-    description: "Absolute Policy mit niedrigem val_action_mse (0.023485)."
-
-  - id: abl_rel_height_delta_e70
-    name: "Ablation Relative · Wrist + Height Delta (0025 · Ep 70)"
-    mode: deploy_relative
-    run_dir: /ros2_ws/data/training/models/ablation/abl_rel_wrist_height_delta-ablation/abl_rel_wrist_height_delta-0025_rel_wrist_height_delta_seed0
-    ckpt_file: epoch=0070-val_action_mse=0.021362
-    default_label: abl_rel_height_delta_e70
-    inference_steps: 10
-    use_progress: true
-    progress_head: prg_0008_mt_sqrt_inv
-    description: "Relative Ablation mit Wrist RGB + dynamischem Height-Delta-Conditioning."
-
-  - id: abl_rel_height_abs_e70
-    name: "Ablation Relative · Wrist + Height Abs (0026 · Ep 70)"
-    mode: deploy_relative
-    run_dir: /ros2_ws/data/training/models/ablation/abl_rel_wrist_height_abs-ablation/abl_rel_wrist_height_abs-0026_rel_wrist_height_abs_seed0
-    ckpt_file: epoch=0070-val_action_mse=0.025793
-    default_label: abl_rel_height_abs_e70
-    inference_steps: 10
-    use_progress: true
-    progress_head: prg_0008_mt_sqrt_inv
-    description: "Relative Ablation mit Wrist RGB + absolutem Height-Conditioning."
-
-  - id: abl_abs_height_abs_e50
-    name: "Ablation Absolute · Wrist + Height Abs (0028 · Ep 50)"
-    mode: deploy
-    run_dir: /ros2_ws/data/training/models/ablation/abl_abs_wrist_height_abs-ablation/abl_abs_wrist_height_abs-0028_abs_wrist_height_abs_seed0
-    ckpt_file: epoch=0050-val_action_mse=0.015468
-    default_label: abl_abs_height_abs_e50
-    inference_steps: 10
-    use_progress: true
-    progress_head: prg_0008_mt_sqrt_inv
-    description: "Absolute Ablation mit niedrigstem Action-MSE (0.015468)."
-
-  - id: abl_rel_wrist_only_e70
-    name: "Ablation Relative · Wrist Only + StateHist (0023 · Ep 70)"
-    mode: deploy_relative
-    run_dir: /ros2_ws/data/training/models/ablation/abl_rel_wrist-ablation/abl_rel_wrist-0023_rel_wrist_only_statehist_seed0
-    ckpt_file: epoch=0070-val_action_mse=0.032226
-    default_label: abl_rel_wrist_only_e70
-    inference_steps: 10
-    use_progress: true
-    progress_head: prg_0008_mt_sqrt_inv
-    description: "Relative Wrist-Only-Ablation mit State-History."
+    description: "Hand-PID: Standard (next_state t+1) | Input: Top-PC + Wrist-RGB + Front-RGB, To=2 | Dataset: foil_lifting_wrist_tesollo.zarr (252 Ep., alt) | Historische Referenz (21.1% Success in runs/foil_lifting_wrist_e40)."

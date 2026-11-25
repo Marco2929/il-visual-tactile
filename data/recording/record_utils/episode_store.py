@@ -12,6 +12,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -343,6 +344,30 @@ def save_episode_label(col_name: str, ep_name: str, body: Dict[str, Any]) -> Dic
         "ok": True,
         "episode": new_name,
         "labels": res["labels"],
+        "collection_data": list_episodes(col_name),
+    }
+
+
+def discard_episode(col_name: str, ep_name: str) -> Dict[str, Any]:
+    ep = resolve_episode_dir(col_name, ep_name)
+    if not ep or not ep.is_dir() or not ep.name.startswith("episode_"):
+        return {"ok": False, "error": f"Unknown episode: {col_name}/{ep_name}"}
+
+    try:
+        shutil.rmtree(ep)
+    except PermissionError:
+        c_ep = to_container_episode_path(ep)
+        subprocess.run(
+            ["docker", "exec", CONTAINER_NAME, "rm", "-rf", c_ep],
+            check=True,
+            timeout=15.0,
+        )
+    except OSError as exc:
+        return {"ok": False, "error": f"Failed to discard episode: {exc}"}
+
+    return {
+        "ok": True,
+        "discarded": ep_name,
         "collection_data": list_episodes(col_name),
     }
 

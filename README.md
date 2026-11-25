@@ -565,7 +565,7 @@ third_party/behavior_graphs/.venv/bin/python data/rollouts/tools/export_behavior
 ./scripts/behavior_graphs.sh
 ```
 
-The same build and viewer controls are also available directly inside the **Operate** cockpit (`http://127.0.0.1:8790` → **Behavior Graphs** tab). For legacy rollouts without online embeddings, `--feature-mode auto` uses `state_action` (or `dino_patch` once `uv sync --extra viz --extra dino --extra droid` is installed inside `third_party/behavior_graphs`).
+The same build and viewer controls are also available directly inside the **Operate** cockpit (`http://127.0.0.1:8790` → **Behavior Graphs** tab). For legacy rollouts without online embeddings, `--feature-mode auto` automatically uses frozen **DINOv3** (`vit_small_patch16_dinov3.lvd1689m`, 2×2 patch grid, same backbone as ManiFlow) if `torch` + `timm` are installed in `third_party/behavior_graphs/.venv`, or falls back to `state_action`.
 
 ---
 

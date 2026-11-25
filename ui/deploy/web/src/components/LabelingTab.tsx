@@ -55,6 +55,7 @@ export const LabelingTab: React.FC<Props> = ({ config, defaultGroup, onToast, th
   const [comment, setComment] = useState('')
   const [tags, setTags] = useState('')
   const [saving, setSaving] = useState(false)
+  const [confirmDiscard, setConfirmDiscard] = useState(false)
 
   const loadGroups = useCallback(async () => {
     try {
@@ -136,7 +137,9 @@ export const LabelingTab: React.FC<Props> = ({ config, defaultGroup, onToast, th
   }, [group])
 
   useEffect(() => {
+    setConfirmDiscard(false)
     if (group && selectedName) loadDetail(group, selectedName)
+    else setDetail(null)
   }, [group, selectedName, loadDetail])
 
   const filteredRollouts = useMemo(() => {
@@ -189,6 +192,44 @@ export const LabelingTab: React.FC<Props> = ({ config, defaultGroup, onToast, th
         )
         if (next) setSelectedName(next.name)
       }
+    } catch (e) {
+      onToast((e as Error).message, true)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const handleDiscard = async () => {
+    if (!group || !selectedName) return
+    setSaving(true)
+    try {
+      const discardedName = selectedName
+      const res = await apiPost<{
+        ok: boolean
+        discarded: string
+        group_data: {
+          counts: Record<string, number>
+          unlabelled: number
+          scored: number
+          success_rate: number | null
+          rollouts: RolloutListItem[]
+        }
+      }>(`/api/rollouts/${encodeURIComponent(group)}/${encodeURIComponent(discardedName)}/discard`, {})
+      setConfirmDiscard(false)
+      setRollouts(res.group_data.rollouts)
+      setStats({
+        counts: res.group_data.counts,
+        unlabelled: res.group_data.unlabelled,
+        scored: res.group_data.scored,
+        success_rate: res.group_data.success_rate,
+      })
+      const next =
+        res.group_data.rollouts.find((r) => r.complete && !r.outcome?.verdict) ||
+        res.group_data.rollouts[0]
+      setSelectedName(next?.name || '')
+      if (!next) setDetail(null)
+      onToast(`Discarded ${discardedName}`)
+      loadGroups()
     } catch (e) {
       onToast((e as Error).message, true)
     } finally {
@@ -532,10 +573,41 @@ export const LabelingTab: React.FC<Props> = ({ config, defaultGroup, onToast, th
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                  <div className="text-[11px] text-slate-500 tabular-mono">
-                    {detail.outcome.annotated_wall
-                      ? `Last labelled: ${detail.outcome.annotated_wall.slice(0, 19)}`
-                      : 'Not labelled yet'}
+                  <div className="flex items-center gap-2 flex-wrap">
+                    {!confirmDiscard ? (
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => setConfirmDiscard(true)}
+                        className="px-3 py-2 rounded-xl text-xs font-bold bg-rose-950/70 hover:bg-rose-800/80 border border-rose-700/70 text-rose-200 cursor-pointer disabled:opacity-50"
+                      >
+                        Discard
+                      </button>
+                    ) : (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={handleDiscard}
+                          className="px-3 py-2 rounded-xl text-xs font-extrabold bg-rose-600 hover:bg-rose-500 text-white shadow cursor-pointer disabled:opacity-50"
+                        >
+                          Confirm Discard ({selectedName})
+                        </button>
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={() => setConfirmDiscard(false)}
+                          className="px-2.5 py-2 rounded-xl text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    )}
+                    <div className="text-[11px] text-slate-500 tabular-mono">
+                      {detail.outcome.annotated_wall
+                        ? `Last labelled: ${detail.outcome.annotated_wall.slice(0, 19)}`
+                        : 'Not labelled yet'}
+                    </div>
                   </div>
                   <div className="flex items-center gap-2">
                     <button

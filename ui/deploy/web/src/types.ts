@@ -381,8 +381,11 @@ export interface BehaviorGraphGroupStatus extends RolloutGroupSummary {
 export interface BehaviorGraphsStatusResponse {
   ok: boolean
   venv_ready: boolean
+  dinov3_ready: boolean
+  total_built_runs: number
   viewer_port: number
   viewer_url: string
+  viewer_ready: boolean
   data_root: string
   groups: BehaviorGraphGroupStatus[]
   build_process: ProcessStatus
