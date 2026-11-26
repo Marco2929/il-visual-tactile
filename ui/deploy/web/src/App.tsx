@@ -3,15 +3,17 @@ import { apiGet, apiPost } from './api'
 import { BehaviorGraphsTab } from './components/BehaviorGraphsTab'
 import { DaggerTab } from './components/DaggerTab'
 import { DeployTab } from './components/DeployTab'
+import { EvalTab } from './components/EvalTab'
 import { LiveMonitorTab } from './components/LiveMonitorTab'
 import { RecordDemosTab } from './components/RecordDemosTab'
 import { UnifiedLabelingTab } from './components/UnifiedLabelingTab'
-import { AppStateResponse, ConfigResponse, DeployFormState, RecordingPreset } from './types'
+import { AppStateResponse, ConfigResponse, DeployFormState, EvalOverviewRun, RecordingPreset } from './types'
 
-type TabId = 'live' | 'deploy' | 'record' | 'dagger' | 'label' | 'graphs'
+type TabId = 'live' | 'deploy' | 'eval' | 'record' | 'dagger' | 'label' | 'graphs'
 
 export default function App() {
   const [tab, setTab] = useState<TabId>('live')
+  const [evalFocusRunDir, setEvalFocusRunDir] = useState<string | null>(null)
   const [labelMode, setLabelMode] = useState<'rollouts' | 'episodes'>('rollouts')
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     try {
@@ -220,8 +222,9 @@ export default function App() {
             <nav className="flex items-center gap-1 bg-[#131c31] p-1 rounded-xl border border-[#23324d] flex-wrap">
               {(
                 [
-                  ['live', 'Eval & Gate'],
+                  ['live', 'Rollouts'],
                   ['deploy', 'Deploy & Models'],
+                  ['eval', 'Model Eval'],
                   ['record', 'Record Demos'],
                   ['dagger', 'HG-DAgger'],
                   ['label', 'Labeling'],
@@ -325,6 +328,32 @@ export default function App() {
             policyLogs={policyLogs}
             loggerLogs={loggerLogs}
             onGoLive={() => setTab('live')}
+            onOpenEval={(runDir) => {
+              setEvalFocusRunDir(runDir)
+              setTab('eval')
+            }}
+            onToast={showToast}
+          />
+        )}
+        {tab === 'eval' && (
+          <EvalTab
+            theme={theme}
+            initialRunDir={evalFocusRunDir}
+            onUseInDeploy={(run: EvalOverviewRun) => {
+              const bestStem =
+                run.eval_summary?.best_ckpt_stem ||
+                (run.eval_summary?.best_ckpt ? run.eval_summary.best_ckpt.replace(/\.ckpt$/, '') : null) ||
+                run.checkpoints[0]?.stem ||
+                ''
+              updateForm({
+                mode: run.suggested_mode,
+                runDir: run.run_dir,
+                ckptFile: bestStem,
+                loggerLabel: `${run.task_name}_${bestStem.slice(0, 10)}`.replace(/[^a-zA-Z0-9_=.-]+/g, '_'),
+              })
+              setTab('deploy')
+              showToast(`Loaded ${run.display_name || run.run_name} in Deploy tab`)
+            }}
             onToast={showToast}
           />
         )}

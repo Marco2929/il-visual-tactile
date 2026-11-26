@@ -328,8 +328,8 @@ class CartesianInferenceControlNode(Node):
         # Every tick: pop one action → smooth → validate → publish.
         self._exec_timer = self.create_timer(1.0 / CONTROL_HZ, self._execute_step)
 
-        # --- Buffer status timer (feedback to producer, lower rate) ---
-        self._status_timer = self.create_timer(1.0 / 10.0, self._publish_buffer_status)
+        # --- Buffer status timer (matches CONTROL_HZ so producer cursor has no 10 Hz quantization) ---
+        self._status_timer = self.create_timer(1.0 / CONTROL_HZ, self._publish_buffer_status)
 
         # --- Watchdog ---
         self._last_chunk_wall = 0.0
@@ -433,6 +433,7 @@ class CartesianInferenceControlNode(Node):
 
         if installed > 0:
             self._last_chunk_wall = timestamp
+            self._publish_buffer_status()
             self.get_logger().debug(
                 f"Merged chunk: {installed}/{chunk_size} actions @ step {anchor} | "
                 f"Buffer depth: {self.schedule.queue_depth()}")
@@ -469,6 +470,7 @@ class CartesianInferenceControlNode(Node):
             return
 
         self._steps_executed += 1
+        self._publish_buffer_status()
 
         # Split into pose (7D: xyz + quat) and hand (6D)
 

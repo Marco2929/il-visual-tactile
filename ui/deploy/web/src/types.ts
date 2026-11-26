@@ -133,14 +133,226 @@ export interface CkptMeta {
   metric: number | null
 }
 
+export type GateStatus = 'PASS' | 'WARN' | 'FAIL'
+
+export interface EvalGate {
+  status: GateStatus
+  tiles: {
+    safety: GateStatus
+    smoothness: GateStatus
+    accuracy: GateStatus
+    latency: GateStatus
+  }
+  reasons: string[]
+}
+
+export interface EvalDryrunModeSummary {
+  n_episodes: number
+  z_min_err_p50_mm: number | null
+  z_min_err_min_mm: number | null
+  z_min_err_max_mm?: number | null
+  z_cmd_min_err_min_mm?: number | null
+  seam_jump_p50_mm?: number | null
+  seam_pullback_p50_mm: number | null
+  seam_pullback_frac?: number | null
+  cv_target?: number | null
+  cv_actual: number | null
+  speed_ratio: number | null
+  hand_desync_deg: number | null
+  workspace_violations: number
+  quat_invalid?: number
+  starved_pct: number
+  per_episode?: Array<Record<string, number | null>>
+}
+
+export interface EvalCheckpointRow {
+  epoch: number
+  ckpt_name: string
+  ckpt_stem: string
+  ckpt_path: string
+  val_action_mse: number | null
+  xy_search_mse: number | null
+  pos_mae_mm: number | null
+  z_mae_mm: number | null
+  rot_mae_deg: number | null
+  hand_mae_deg: number | null
+  phase_mse: Record<string, number | null>
+  phase_pos_mae_mm: Record<string, number | null>
+}
+
+export interface EvalModalityVariant {
+  val_action_mse: number | null
+  xy_search_mse: number | null
+  pos_mae_mm: number | null
+  z_mae_mm: number | null
+  rot_mae_deg: number | null
+  hand_mae_deg: number | null
+  ratio_vs_full?: number | null
+  xy_search_ratio_vs_full?: number | null
+  pos_mae_ratio_vs_full?: number | null
+  phase_mse?: Record<string, number | null>
+}
+
+export interface EvalSummary {
+  schema_version?: number
+  evaluated_at?: string
+  elapsed_sec?: number
+  run_dir: string
+  run_name?: string
+  zarr_path?: string
+  task_name?: string
+  is_relative?: boolean
+  action_type?: string
+  n_obs_steps?: number
+  n_action_steps?: number
+  horizon?: number
+  use_ema?: boolean
+  best_epoch: number | null
+  best_ckpt: string | null
+  best_ckpt_stem?: string | null
+  best_val_action_mse: number | null
+  best_pos_mae_mm?: number | null
+  best_z_mae_mm?: number | null
+  best_rot_mae_deg?: number | null
+  best_hand_mae_deg?: number | null
+  best_xy_search_epoch?: number | null
+  best_xy_search_mse?: number | null
+  checkpoints?: EvalCheckpointRow[]
+  modality_ablation_on_best?: Record<string, EvalModalityVariant>
+  sample_consistency?: {
+    k_samples: number
+    n_windows?: number
+    seed_std_pos_mean_mm: number | null
+    seed_std_pos_p95_mm: number | null
+    seed_std_pos_step0_mm?: number | null
+    seed_std_hand_mean_deg: number | null
+  }
+  latency?: {
+    n_runs: number
+    infer_p50_ms: number | null
+    infer_p95_ms: number | null
+    infer_mean_ms: number | null
+  }
+  dryrun?: {
+    fzi_gain?: number
+    sim_infer_ms?: number
+    closed_loop?: EvalDryrunModeSummary
+    open_loop?: EvalDryrunModeSummary
+  }
+  gate?: EvalGate
+}
+
+export interface RealRolloutItem {
+  group: string
+  rollout_id: string
+  run_dir: string
+  run_name: string
+  ckpt_stem: string
+  epoch: number | null
+  verdict: string
+  success: boolean | null
+  failure_mode: string | null
+  behavior: Record<string, number | null>
+  comment: string
+  duration_s: number | null
+  timestamp: string
+}
+
+export interface RealRolloutAggregate {
+  n_rollouts: number
+  n_judged: number
+  n_success: number
+  n_partial: number
+  n_fail: number
+  n_void: number
+  n_unlabelled: number
+  success_rate: number | null
+  failure_modes: Record<string, number>
+  behavior_means: Record<string, number | null>
+  groups: string[]
+  epoch?: number | null
+  rollouts: RealRolloutItem[]
+  by_ckpt?: Record<string, RealRolloutAggregate>
+}
+
 export interface DiscoveredRun {
   group: string
   run_name: string
+  display_name?: string
+  short_label?: string
+  action_type?: string
+  modalities?: string
+  dataset_tag?: string
   run_dir: string
   task_name: string
   suggested_mode: 'deploy' | 'deploy_relative'
   checkpoints: CkptMeta[]
-  eval: { best_ckpt?: string; best_val_action_mse?: number }
+  eval: {
+    best_ckpt?: string | null
+    best_epoch?: number | null
+    best_val_action_mse?: number | null
+    best_pos_mae_mm?: number | null
+    best_z_mae_mm?: number | null
+    best_hand_mae_deg?: number | null
+    action_type?: string | null
+    is_relative?: boolean | null
+    gate?: EvalGate | null
+    dryrun_closed?: EvalDryrunModeSummary | null
+    dryrun_open?: EvalDryrunModeSummary | null
+    latency?: EvalSummary['latency'] | null
+    has_traces?: boolean
+    timestamp?: string | null
+  }
+}
+
+export interface EvalOverviewRun extends DiscoveredRun {
+  has_eval: boolean
+  has_traces: boolean
+  has_report: boolean
+  eval_summary: EvalSummary | null
+  real_rollouts: RealRolloutAggregate | null
+}
+
+export interface EvalOverviewResponse {
+  ok: boolean
+  runs: EvalOverviewRun[]
+  n_total: number
+  n_evaluated: number
+  n_with_real_rollouts: number
+  eval_process: ProcessStatus
+}
+
+export interface EvalTraceModeData {
+  metrics: Record<string, number | null>
+  t_s: number[]
+  z_demo_mm: number[]
+  z_target_mm: number[]
+  z_exec_mm: number[]
+  v_demo_mms: number[]
+  v_exec_mms: number[]
+  hand_demo_deg: number[]
+  hand_exec_deg: number[]
+  chunk_t_s: number[]
+  pinch_demo_t_s: number | null
+  pinch_exec_t_s: number | null
+  z_demo_min_mm: number
+}
+
+export interface EvalTracesResponse {
+  ok: boolean
+  data: {
+    run_dir: string
+    ckpt_name: string
+    ckpt_stem: string
+    is_relative: boolean
+    action_type: string
+    fzi_gain: number
+    episodes: Array<{
+      episode_id: number
+      closed_loop: EvalTraceModeData
+      open_loop: EvalTraceModeData
+    }>
+  }
 }
 
 export interface ProgressHeadOpt {
@@ -252,7 +464,7 @@ export interface TelemetryState {
 export interface AppStateResponse {
   ok: boolean
   mock_mode?: boolean
-  processes: Record<'bridge' | 'policy' | 'logger' | 'recorder' | 'dagger' | 'bg_build' | 'bg_viewer', ProcessStatus>
+  processes: Record<'bridge' | 'policy' | 'logger' | 'recorder' | 'dagger' | 'bg_build' | 'bg_viewer' | 'eval', ProcessStatus>
   last_stop_ms: number | null
   last_gate_action: string | null
   ros: TelemetryState

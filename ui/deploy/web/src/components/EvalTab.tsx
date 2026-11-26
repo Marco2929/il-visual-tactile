@@ -1,0 +1,1530 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { apiGet, apiPost } from '../api'
+import {
+  EvalCheckpointRow,
+  EvalOverviewResponse,
+  EvalOverviewRun,
+  EvalTraceModeData,
+  EvalTracesResponse,
+  GateStatus,
+} from '../types'
+
+interface Props {
+  theme: 'dark' | 'light'
+  initialRunDir?: string | null
+  onUseInDeploy: (run: EvalOverviewRun) => void
+  onToast: (msg: string, isErr?: boolean) => void
+}
+
+function fmtNum(v: number | null | undefined, digits = 1, suffix = ''): string {
+  if (v === null || v === undefined || Number.isNaN(v)) return '–'
+  return `${v.toFixed(digits)}${suffix}`
+}
+
+function fmtSigned(v: number | null | undefined, digits = 1, suffix = ''): string {
+  if (v === null || v === undefined || Number.isNaN(v)) return '–'
+  const sign = v > 0 ? '+' : ''
+  return `${sign}${v.toFixed(digits)}${suffix}`
+}
+
+function runDisplayName(r: EvalOverviewRun): string {
+  if (r.display_name) return r.display_name
+  return r.run_name
+    .replace(/^foil_lifting_wrist_recorded_action-maniflow_multimodal_policy-/, '')
+    .replace(/^foil_lifting_wrist-maniflow_multimodal_policy-/, '')
+    .replace(/^foil_lifting_relative-maniflow_multimodal_policy-/, 'rel-')
+    .replace(/^abl_[a-z0-9_]+-/, '')
+    .replace(/_seed0$/, '')
+}
+
+function runShortLabel(r: EvalOverviewRun): string {
+  if (r.short_label) return r.short_label
+  return runDisplayName(r).slice(0, 16)
+}
+
+function runActionType(r: EvalOverviewRun): string | null {
+  return r.eval_summary?.action_type || r.action_type || null
+}
+
+function actionTypeBadge(actionType?: string | null): { label: string; cls: string } {
+  if (actionType === 'inverse_controller') {
+    return { label: 'inv_ctrl', cls: 'bg-emerald-950/70 border-emerald-600/70 text-emerald-300' }
+  }
+  if (actionType === 'recorded' || actionType === 'recorded_action') {
+    return { label: 'recorded', cls: 'bg-rose-950/70 border-rose-600/70 text-rose-300' }
+  }
+  if (actionType === 'next_state') {
+    return { label: 'state+1', cls: 'bg-sky-950/70 border-sky-600/70 text-sky-300' }
+  }
+  return { label: actionType || '?', cls: 'bg-slate-800 border-slate-700 text-slate-300' }
+}
+
+function gatePillClass(status?: GateStatus | null): string {
+  if (status === 'PASS') return 'bg-emerald-950/80 border-emerald-500/70 text-emerald-300'
+  if (status === 'WARN') return 'bg-amber-950/80 border-amber-500/70 text-amber-300'
+  if (status === 'FAIL') return 'bg-red-950/80 border-red-500/70 text-red-300'
+  return 'bg-slate-800/90 border-slate-700 text-slate-400'
+}
+
+function gateTileBg(status?: GateStatus | null): string {
+  if (status === 'PASS') return 'bg-emerald-950/30 border-emerald-600/50'
+  if (status === 'WARN') return 'bg-amber-950/30 border-amber-500/60'
+  if (status === 'FAIL') return 'bg-red-950/35 border-red-500/70'
+  return 'bg-[#0b1120]/70 border-slate-800'
+}
+
+// ============================================================================
+// Chart 1: Checkpoint Epoch Sweep (SVG)
+// ============================================================================
+const EpochSweepChart: React.FC<{
+  rows: EvalCheckpointRow[]
+  bestEpoch: number | null
+  realByCkpt?: Record<string, { epoch?: number | null; success_rate: number | null; n_judged: number; n_success: number; n_rollouts: number }>
+  theme: 'dark' | 'light'
+}> = ({ rows, bestEpoch, realByCkpt, theme }) => {
+  const [metric, setMetric] = useState<'pos_mae_mm' | 'hand_mae_deg' | 'val_action_mse'>('pos_mae_mm')
+  const [showPhases, setShowPhases] = useState(true)
+
+  const sorted = useMemo(() => [...rows].sort((a, b) => a.epoch - b.epoch), [rows])
+  const W = 540
+  const H = 220
+  const padL = 46
+  const padR = 16
+  const padT = 18
+  const padB = 30
+  const plotW = W - padL - padR
+  const plotH = H - padT - padB
+
+  const gridCol = theme === 'dark' ? '#1e293b' : '#e2e8f0'
+  const textCol = theme === 'dark' ? '#94a3b8' : '#475569'
+
+  const getVal = (r: EvalCheckpointRow): number | null => {
+    const v = r[metric]
+    return typeof v === 'number' && Number.isFinite(v) ? v : null
+  }
+
+  const phaseSeries = useMemo(() => {
+    if (!showPhases || metric === 'hand_mae_deg') return []
+    const keys = [
+      { k: 'xy_search', label: 'XY Search', color: '#38bdf8' },
+      { k: 'descend_grasp', label: 'Grasp', color: '#f59e0b' },
+      { k: 'lift', label: 'Lift', color: '#a78bfa' },
+    ]
+    return keys.map(({ k, label, color }) => ({
+      label,
+      color,
+      pts: sorted
+        .map((r) => {
+          const src = metric === 'pos_mae_mm' ? r.phase_pos_mae_mm : r.phase_mse
+          const v = src?.[k]
+          return typeof v === 'number' && Number.isFinite(v) ? { ep: r.epoch, v } : null
+        })
+        .filter((x): x is { ep: number; v: number } => x !== null),
+    }))
+  }, [sorted, showPhases, metric])
+
+  const mainPts = sorted
+    .map((r) => {
+      const v = getVal(r)
+      return v !== null ? { ep: r.epoch, v, stem: r.ckpt_stem } : null
+    })
+    .filter((x): x is { ep: number; v: number; stem: string } => x !== null)
+
+  if (!mainPts.length) {
+    return <div className="text-xs text-slate-400 py-8 text-center">No checkpoint sweep data available yet.</div>
+  }
+
+  const allVals = [
+    ...mainPts.map((p) => p.v),
+    ...phaseSeries.flatMap((s) => s.pts.map((p) => p.v)),
+  ]
+  const minEp = Math.min(...mainPts.map((p) => p.ep))
+  const maxEp = Math.max(...mainPts.map((p) => p.ep))
+  const yMin = 0
+  const yMax = Math.max(...allVals) * 1.12 || 1
+
+  const xOf = (ep: number) =>
+    maxEp === minEp ? padL + plotW / 2 : padL + ((ep - minEp) / (maxEp - minEp)) * plotW
+  const yOf = (v: number) => padT + plotH - ((v - yMin) / (yMax - yMin)) * plotH
+
+  const pathOf = (pts: Array<{ ep: number; v: number }>) =>
+    pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${xOf(p.ep).toFixed(1)},${yOf(p.v).toFixed(1)}`).join(' ')
+
+  const realMarkers: Array<{ ep: number; v: number; sr: number | null; label: string }> = []
+  if (realByCkpt) {
+    for (const agg of Object.values(realByCkpt)) {
+      if (agg.epoch === null || agg.epoch === undefined) continue
+      const match = mainPts.find((p) => p.ep === agg.epoch)
+      if (!match) continue
+      const sr = agg.success_rate
+      const lbl =
+        agg.n_judged > 0
+          ? `Real ${agg.n_success}/${agg.n_judged} (${Math.round((sr ?? 0) * 100)}%)`
+          : `Real ${agg.n_rollouts} (unlabelled)`
+      realMarkers.push({ ep: match.ep, v: match.v, sr, label: lbl })
+    }
+  }
+
+  const unit = metric === 'pos_mae_mm' ? 'mm' : metric === 'hand_mae_deg' ? '°' : ''
+  const digits = metric === 'val_action_mse' ? 4 : 1
+
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1 bg-[#0b1120] p-0.5 rounded-lg border border-slate-800">
+          {(
+            [
+              ['pos_mae_mm', '3D Pos (mm)'],
+              ['hand_mae_deg', 'Hand (°)'],
+              ['val_action_mse', 'Val MSE'],
+            ] as const
+          ).map(([k, lbl]) => (
+            <button
+              key={k}
+              type="button"
+              onClick={() => setMetric(k)}
+              className={`px-2 py-1 rounded text-[11px] font-bold cursor-pointer ${
+                metric === k ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              {lbl}
+            </button>
+          ))}
+        </div>
+        {metric !== 'hand_mae_deg' && (
+          <label className="flex items-center gap-1.5 text-[11px] text-slate-400 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={showPhases}
+              onChange={(e) => setShowPhases(e.target.checked)}
+              className="accent-sky-500"
+            />
+            Phases
+          </label>
+        )}
+      </div>
+
+      <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-auto select-none">
+        {[0, 0.25, 0.5, 0.75, 1].map((f) => {
+          const y = padT + plotH * (1 - f)
+          const val = yMin + (yMax - yMin) * f
+          return (
+            <g key={f}>
+              <line x1={padL} x2={W - padR} y1={y} y2={y} stroke={gridCol} strokeWidth={1} />
+              <text x={padL - 6} y={y + 3.5} textAnchor="end" fontSize={9.5} fill={textCol} className="tabular-mono">
+                {val.toFixed(digits)}
+              </text>
+            </g>
+          )
+        })}
+
+        {phaseSeries.map((s) =>
+          s.pts.length > 1 ? (
+            <path
+              key={s.label}
+              d={pathOf(s.pts)}
+              fill="none"
+              stroke={s.color}
+              strokeWidth={1.5}
+              strokeDasharray="4 3"
+              opacity={0.75}
+            />
+          ) : null,
+        )}
+
+        {mainPts.length > 1 && (
+          <path d={pathOf(mainPts)} fill="none" stroke="#10b981" strokeWidth={2.5} strokeLinejoin="round" />
+        )}
+
+        {mainPts.map((p) => {
+          const isBest = p.ep === bestEpoch
+          return (
+            <g key={p.ep}>
+              <circle
+                cx={xOf(p.ep)}
+                cy={yOf(p.v)}
+                r={isBest ? 5.5 : 3.5}
+                fill={isBest ? '#fbbf24' : '#10b981'}
+                stroke={theme === 'dark' ? '#0b1120' : '#ffffff'}
+                strokeWidth={1.5}
+              >
+                <title>
+                  Ep {p.ep}: {p.v.toFixed(digits)}
+                  {unit}
+                  {isBest ? ' (Best)' : ''}
+                </title>
+              </circle>
+              <text
+                x={xOf(p.ep)}
+                y={H - 10}
+                textAnchor="middle"
+                fontSize={9.5}
+                fill={isBest ? '#fbbf24' : textCol}
+                fontWeight={isBest ? 700 : 400}
+                className="tabular-mono"
+              >
+                E{p.ep}
+              </text>
+            </g>
+          )
+        })}
+
+        {realMarkers.map((m) => {
+          const cx = xOf(m.ep)
+          const cy = Math.max(padT + 10, yOf(m.v) - 14)
+          const fill = m.sr === null ? '#94a3b8' : m.sr >= 0.7 ? '#22c55e' : m.sr >= 0.35 ? '#f59e0b' : '#ef4444'
+          return (
+            <g key={`real-${m.ep}`}>
+              <polygon
+                points={`${cx},${cy - 6} ${cx + 6},${cy} ${cx},${cy + 6} ${cx - 6},${cy}`}
+                fill={fill}
+                stroke="#ffffff"
+                strokeWidth={1.2}
+              >
+                <title>
+                  Ep {m.ep} — {m.label}
+                </title>
+              </polygon>
+            </g>
+          )
+        })}
+      </svg>
+
+      <div className="flex flex-wrap items-center gap-3 text-[10px] text-slate-400">
+        <span className="flex items-center gap-1">
+          <span className="inline-block w-2.5 h-0.5 bg-emerald-400" /> Overall
+        </span>
+        <span className="flex items-center gap-1">
+          <span className="inline-block w-2 h-2 rounded-full bg-amber-400" /> Best Epoch
+        </span>
+        {showPhases && metric !== 'hand_mae_deg' && (
+          <>
+            <span className="flex items-center gap-1">
+              <span className="inline-block w-2.5 h-0.5 bg-sky-400" /> XY Search
+            </span>
+            <span className="flex items-center gap-1">
+              <span className="inline-block w-2.5 h-0.5 bg-amber-400" /> Grasp
+            </span>
+            <span className="flex items-center gap-1">
+              <span className="inline-block w-2.5 h-0.5 bg-violet-400" /> Lift
+            </span>
+          </>
+        )}
+        {realMarkers.length > 0 && (
+          <span className="flex items-center gap-1">
+            <span className="inline-block w-2 h-2 rotate-45 bg-emerald-400 border border-white" /> Tested on Robot
+          </span>
+        )}
+      </div>
+    </div>
+  )
+}
+
+// ============================================================================
+// Chart 2: Modality Sensitivity Horizontal Bar Chart
+// ============================================================================
+const ModalityAblationChart: React.FC<{
+  ablation: Record<string, { ratio_vs_full?: number | null; pos_mae_mm?: number | null; xy_search_ratio_vs_full?: number | null }>
+}> = ({ ablation }) => {
+  const entries = [
+    { key: 'shuffle_wrist', label: 'Wrist RGB (shuffle)', desc: 'Camera grounding' },
+    { key: 'shuffle_pc', label: 'Point Cloud (shuffle)', desc: '3D geometry usage' },
+    { key: 'shuffle_state', label: 'Robot State (shuffle)', desc: 'Proprioception' },
+    { key: 'zero_state', label: 'Robot State (zero)', desc: 'State collapse' },
+  ].filter((e) => ablation[e.key] !== undefined)
+
+  if (!entries.length) {
+    return <div className="text-xs text-slate-400 py-8 text-center">No modality ablation data available yet.</div>
+  }
+
+  const maxRatio = Math.max(2.5, ...entries.map((e) => Number(ablation[e.key]?.ratio_vs_full ?? 1)))
+
+  return (
+    <div className="space-y-3 py-1">
+      {entries.map((e) => {
+        const d = ablation[e.key]
+        const ratio = Number(d?.ratio_vs_full ?? 1)
+        const pct = Math.min(100, (ratio / maxRatio) * 100)
+        const refPct = Math.min(100, (1.0 / maxRatio) * 100)
+        const isVision = e.key === 'shuffle_wrist' || e.key === 'shuffle_pc'
+        const barColor =
+          isVision && ratio < 1.12
+            ? 'bg-amber-500/80'
+            : e.key === 'shuffle_wrist'
+            ? 'bg-sky-500'
+            : e.key === 'shuffle_pc'
+            ? 'bg-indigo-500'
+            : e.key === 'shuffle_state'
+            ? 'bg-emerald-500'
+            : 'bg-rose-500'
+
+        return (
+          <div key={e.key} className="space-y-1">
+            <div className="flex items-center justify-between text-xs">
+              <div>
+                <span className="font-semibold text-slate-200">{e.label}</span>
+                <span className="ml-2 text-[10px] text-slate-500">{e.desc}</span>
+              </div>
+              <div className="tabular-mono flex items-center gap-2">
+                <span className="text-[11px] text-slate-400">
+                  {d?.pos_mae_mm !== null && d?.pos_mae_mm !== undefined ? `${d.pos_mae_mm.toFixed(1)}mm` : ''}
+                </span>
+                <span
+                  className={`font-bold text-xs ${
+                    isVision && ratio < 1.12 ? 'text-amber-400' : ratio >= 1.3 ? 'text-sky-300' : 'text-slate-200'
+                  }`}
+                >
+                  {ratio.toFixed(2)}×
+                </span>
+              </div>
+            </div>
+            <div className="relative h-4 rounded-md bg-[#0b1120] border border-slate-800 overflow-hidden">
+              <div className={`h-full rounded-md transition-all ${barColor}`} style={{ width: `${pct}%` }} />
+              <div
+                className="absolute top-0 bottom-0 w-[1.5px] bg-slate-300/70"
+                style={{ left: `${refPct}%` }}
+                title="1.0× Baseline (full input)"
+              />
+            </div>
+          </div>
+        )
+      })}
+      <div className="flex items-center justify-between text-[10px] text-slate-500 pt-1">
+        <span>Vertical line = 1.0× (no effect when corrupted)</span>
+        <span>Higher = stronger reliance on modality</span>
+      </div>
+    </div>
+  )
+}
+
+// ============================================================================
+// Chart 3: DRTC/RTC + FZI-Plant Dry-Run Trajectory Overlay (Z + Speed)
+// ============================================================================
+const DryRunTrajectoryChart: React.FC<{
+  traces: EvalTracesResponse['data'] | null
+  loading: boolean
+  theme: 'dark' | 'light'
+}> = ({ traces, loading, theme }) => {
+  const [epIdx, setEpIdx] = useState(0)
+  const [mode, setMode] = useState<'closed_loop' | 'open_loop'>('closed_loop')
+
+  useEffect(() => {
+    setEpIdx(0)
+  }, [traces?.run_dir, traces?.ckpt_stem])
+
+  if (loading) {
+    return <div className="text-xs text-slate-400 py-10 text-center">Loading dry-run trajectories…</div>
+  }
+  if (!traces || !traces.episodes?.length) {
+    return (
+      <div className="text-xs text-slate-400 py-10 text-center">
+        No `eval_traces.json` found — run Offline Eval to generate DRTC/RTC + FZI plant dry-run plots.
+      </div>
+    )
+  }
+
+  const ep = traces.episodes[Math.min(epIdx, traces.episodes.length - 1)]
+  const d: EvalTraceModeData = ep[mode]
+  const m = d.metrics || {}
+
+  const W = 880
+  const Hz = 200
+  const Hv = 120
+  const padL = 52
+  const padR = 16
+  const padT = 16
+  const padB = 24
+  const plotW = W - padL - padR
+  const plotHz = Hz - padT - padB
+  const plotHv = Hv - padT - padB
+
+  const gridCol = theme === 'dark' ? '#1e293b' : '#e2e8f0'
+  const textCol = theme === 'dark' ? '#94a3b8' : '#475569'
+
+  const tMax = Math.max(0.5, d.t_s[d.t_s.length - 1] || 1)
+  const xOf = (t: number) => padL + (t / tMax) * plotW
+
+  const allZ = [...d.z_demo_mm, ...d.z_target_mm, ...d.z_exec_mm, d.z_demo_min_mm]
+  const zMinRaw = Math.min(...allZ)
+  const zMaxRaw = Math.max(...allZ)
+  const zSpan = Math.max(20, zMaxRaw - zMinRaw)
+  const zMin = zMinRaw - zSpan * 0.1
+  const zMax = zMaxRaw + zSpan * 0.08
+  const yZ = (z: number) => padT + plotHz - ((z - zMin) / (zMax - zMin)) * plotHz
+
+  const allV = [...d.v_demo_mms, ...d.v_exec_mms]
+  const vMax = Math.max(40, ...allV) * 1.12
+  const yV = (v: number) => padT + plotHv - (Math.max(0, v) / vMax) * plotHv
+
+  const buildPath = (ts: number[], ys: number[], yFn: (v: number) => number) =>
+    ts.map((t, i) => `${i === 0 ? 'M' : 'L'}${xOf(t).toFixed(1)},${yFn(ys[i]).toFixed(1)}`).join(' ')
+
+  const floorY = yZ(d.z_demo_min_mm)
+  const zErr = m.z_min_err_mm
+  const execColor = zErr !== null && zErr !== undefined && zErr < -15 ? '#ef4444' : '#10b981'
+
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 flex-wrap">
+          {traces.episodes.map((e, i) => (
+            <button
+              key={e.episode_id}
+              type="button"
+              onClick={() => setEpIdx(i)}
+              className={`px-2.5 py-1 rounded-lg text-xs font-bold tabular-mono border cursor-pointer ${
+                i === epIdx
+                  ? 'bg-sky-600 text-white border-sky-400'
+                  : 'bg-[#0b1120] text-slate-300 border-slate-700 hover:border-slate-500'
+              }`}
+            >
+              Val Ep {e.episode_id}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex items-center gap-1 bg-[#0b1120] p-0.5 rounded-lg border border-slate-800">
+          {(
+            [
+              ['closed_loop', 'Closed-Loop Proprio (Real Drift)'],
+              ['open_loop', 'Open-Loop Proprio (Demo State)'],
+            ] as const
+          ).map(([k, lbl]) => (
+            <button
+              key={k}
+              type="button"
+              onClick={() => setMode(k)}
+              className={`px-2.5 py-1 rounded text-[11px] font-bold cursor-pointer ${
+                mode === k ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              {lbl}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Inline KPI strip for selected episode */}
+      <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+        <div className="bg-[#0b1120]/80 border border-slate-800 rounded-xl px-3 py-2">
+          <div className="text-[10px] text-slate-400 uppercase font-semibold">Z-Min Error</div>
+          <div
+            className={`text-sm font-extrabold tabular-mono ${
+              zErr !== null && zErr !== undefined && zErr < -15
+                ? 'text-red-400'
+                : zErr !== null && zErr !== undefined && zErr > 18
+                ? 'text-amber-400'
+                : 'text-emerald-400'
+            }`}
+          >
+            {fmtSigned(zErr, 1, ' mm')}
+          </div>
+        </div>
+        <div className="bg-[#0b1120]/80 border border-slate-800 rounded-xl px-3 py-2">
+          <div className="text-[10px] text-slate-400 uppercase font-semibold">Seam Pullback</div>
+          <div className="text-sm font-extrabold tabular-mono text-slate-100">
+            {fmtSigned(m.seam_pullback_p50_mm, 1, ' mm')}
+          </div>
+        </div>
+        <div className="bg-[#0b1120]/80 border border-slate-800 rounded-xl px-3 py-2">
+          <div className="text-[10px] text-slate-400 uppercase font-semibold">Speed CV (Smooth)</div>
+          <div className="text-sm font-extrabold tabular-mono text-slate-100">{fmtNum(m.cv_actual, 2)}</div>
+        </div>
+        <div className="bg-[#0b1120]/80 border border-slate-800 rounded-xl px-3 py-2">
+          <div className="text-[10px] text-slate-400 uppercase font-semibold">Speed Ratio</div>
+          <div className="text-sm font-extrabold tabular-mono text-slate-100">{fmtNum(m.speed_ratio, 2, '×')}</div>
+        </div>
+        <div className="bg-[#0b1120]/80 border border-slate-800 rounded-xl px-3 py-2">
+          <div className="text-[10px] text-slate-400 uppercase font-semibold">Hand Desync</div>
+          <div className="text-sm font-extrabold tabular-mono text-slate-100">{fmtNum(m.hand_desync_deg, 1, '°')}</div>
+        </div>
+      </div>
+
+      {/* Z Trajectory SVG */}
+      <div className="bg-[#0b1120]/80 rounded-xl border border-slate-800 p-2">
+        <div className="flex flex-wrap items-center justify-between px-2 pb-1 text-[10px] text-slate-400">
+          <span className="font-bold text-slate-200 uppercase tracking-wider">Z Height (mm) — FZI Plant + DRTC/RTC</span>
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="flex items-center gap-1">
+              <span className="inline-block w-3 h-0.5 bg-slate-400" /> Demo
+            </span>
+            <span className="flex items-center gap-1">
+              <span className="inline-block w-3 h-0.5 bg-sky-400" /> Target (RTC)
+            </span>
+            <span className="flex items-center gap-1">
+              <span className="inline-block w-3 h-0.5" style={{ backgroundColor: execColor }} /> Exec (FZI Plant)
+            </span>
+            <span className="flex items-center gap-1">
+              <span className="inline-block w-3 h-0.5 bg-red-500" /> Demo Floor ({d.z_demo_min_mm.toFixed(0)}mm)
+            </span>
+          </div>
+        </div>
+        <svg viewBox={`0 0 ${W} ${Hz}`} className="w-full h-auto select-none">
+          <rect
+            x={padL}
+            y={Math.min(Hz - padB, floorY)}
+            width={plotW}
+            height={Math.max(0, Hz - padB - Math.min(Hz - padB, floorY))}
+            fill="#ef4444"
+            opacity={0.09}
+          />
+          {[0, 0.25, 0.5, 0.75, 1].map((f) => {
+            const y = padT + plotHz * (1 - f)
+            const val = zMin + (zMax - zMin) * f
+            return (
+              <g key={f}>
+                <line x1={padL} x2={W - padR} y1={y} y2={y} stroke={gridCol} strokeWidth={1} />
+                <text x={padL - 6} y={y + 3.5} textAnchor="end" fontSize={9.5} fill={textCol} className="tabular-mono">
+                  {val.toFixed(0)}
+                </text>
+              </g>
+            )
+          })}
+
+          {(d.chunk_t_s ?? []).map((ct, idx) => (
+            <line
+              key={idx}
+              x1={xOf(ct)}
+              x2={xOf(ct)}
+              y1={padT}
+              y2={Hz - padB}
+              stroke={theme === 'dark' ? '#334155' : '#cbd5e1'}
+              strokeWidth={0.8}
+              strokeDasharray="2 4"
+            />
+          ))}
+
+          <line x1={padL} x2={W - padR} y1={floorY} y2={floorY} stroke="#ef4444" strokeWidth={1.3} strokeDasharray="5 4" />
+
+          {d.pinch_demo_t_s !== null && d.pinch_demo_t_s !== undefined && (
+            <g>
+              <line x1={xOf(d.pinch_demo_t_s)} x2={xOf(d.pinch_demo_t_s)} y1={padT} y2={Hz - padB} stroke="#94a3b8" strokeWidth={1.2} />
+              <text x={xOf(d.pinch_demo_t_s) + 3} y={padT + 10} fontSize={9} fill="#94a3b8">
+                Pinch Demo
+              </text>
+            </g>
+          )}
+          {d.pinch_exec_t_s !== null && d.pinch_exec_t_s !== undefined && (
+            <g>
+              <line x1={xOf(d.pinch_exec_t_s)} x2={xOf(d.pinch_exec_t_s)} y1={padT} y2={Hz - padB} stroke="#f59e0b" strokeWidth={1.4} />
+              <text x={xOf(d.pinch_exec_t_s) + 3} y={padT + 20} fontSize={9} fill="#f59e0b">
+                Pinch Exec
+              </text>
+            </g>
+          )}
+
+          <path d={buildPath(d.t_s, d.z_demo_mm, yZ)} fill="none" stroke="#94a3b8" strokeWidth={1.8} strokeDasharray="5 3" />
+          <path d={buildPath(d.t_s, d.z_target_mm, yZ)} fill="none" stroke="#38bdf8" strokeWidth={1.5} opacity={0.85} />
+          <path d={buildPath(d.t_s, d.z_exec_mm, yZ)} fill="none" stroke={execColor} strokeWidth={2.4} />
+
+          {[0, 0.25, 0.5, 0.75, 1].map((f) => {
+            const t = tMax * f
+            return (
+              <text key={f} x={xOf(t)} y={Hz - 6} textAnchor="middle" fontSize={9.5} fill={textCol} className="tabular-mono">
+                {t.toFixed(1)}s
+              </text>
+            )
+          })}
+        </svg>
+      </div>
+
+      {/* Speed Profile SVG */}
+      <div className="bg-[#0b1120]/80 rounded-xl border border-slate-800 p-2">
+        <div className="flex items-center justify-between px-2 pb-1 text-[10px] text-slate-400">
+          <span className="font-bold text-slate-200 uppercase tracking-wider">
+            End-Effector Speed (mm/s) — Vertical Lines = Chunk Boundaries
+          </span>
+          <div className="flex items-center gap-3">
+            <span className="flex items-center gap-1">
+              <span className="inline-block w-3 h-0.5 bg-slate-500" /> Demo Speed
+            </span>
+            <span className="flex items-center gap-1">
+              <span className="inline-block w-3 h-0.5 bg-sky-400" /> Exec Speed
+            </span>
+          </div>
+        </div>
+        <svg viewBox={`0 0 ${W} ${Hv}`} className="w-full h-auto select-none">
+          {[0, 0.5, 1].map((f) => {
+            const y = padT + plotHv * (1 - f)
+            const val = vMax * f
+            return (
+              <g key={f}>
+                <line x1={padL} x2={W - padR} y1={y} y2={y} stroke={gridCol} strokeWidth={1} />
+                <text x={padL - 6} y={y + 3.5} textAnchor="end" fontSize={9.5} fill={textCol} className="tabular-mono">
+                  {val.toFixed(0)}
+                </text>
+              </g>
+            )
+          })}
+          {(d.chunk_t_s ?? []).map((ct, idx) => (
+            <line
+              key={idx}
+              x1={xOf(ct)}
+              x2={xOf(ct)}
+              y1={padT}
+              y2={Hv - padB}
+              stroke="#f59e0b"
+              opacity={0.35}
+              strokeWidth={1}
+            />
+          ))}
+          <path d={buildPath(d.t_s, d.v_demo_mms, yV)} fill="none" stroke="#64748b" strokeWidth={1.4} strokeDasharray="4 3" />
+          <path d={buildPath(d.t_s, d.v_exec_mms, yV)} fill="none" stroke="#38bdf8" strokeWidth={2.0} />
+          {[0, 0.25, 0.5, 0.75, 1].map((f) => {
+            const t = tMax * f
+            return (
+              <text key={f} x={xOf(t)} y={Hv - 6} textAnchor="middle" fontSize={9.5} fill={textCol} className="tabular-mono">
+                {t.toFixed(1)}s
+              </text>
+            )
+          })}
+        </svg>
+      </div>
+    </div>
+  )
+}
+
+// ============================================================================
+// Chart 4: Offline <-> Real Hardware Scatter Plot
+// ============================================================================
+type ScatterXKey = 'z_min_err' | 'pos_mae' | 'seam_pullback' | 'cv_actual' | 'val_mse'
+
+const OfflineRealScatterChart: React.FC<{
+  runs: EvalOverviewRun[]
+  selectedRunDir: string | null
+  onSelectRun: (runDir: string) => void
+  theme: 'dark' | 'light'
+}> = ({ runs, selectedRunDir, onSelectRun, theme }) => {
+  const [xKey, setXKey] = useState<ScatterXKey>('z_min_err')
+
+  const getX = (r: EvalOverviewRun): number | null => {
+    const ev = r.eval_summary
+    if (!ev) return null
+    if (xKey === 'z_min_err') return ev.dryrun?.closed_loop?.z_min_err_p50_mm ?? null
+    if (xKey === 'pos_mae') return ev.best_pos_mae_mm ?? null
+    if (xKey === 'seam_pullback') return ev.dryrun?.closed_loop?.seam_pullback_p50_mm ?? null
+    if (xKey === 'cv_actual') return ev.dryrun?.closed_loop?.cv_actual ?? null
+    return ev.best_val_action_mse ?? null
+  }
+
+  const pts = useMemo(() => {
+    return runs
+      .map((r) => {
+        const x = getX(r)
+        if (x === null || Number.isNaN(x)) return null
+        const rr = r.real_rollouts
+        const sr = rr && rr.n_judged > 0 && rr.success_rate !== null ? rr.success_rate * 100 : null
+        return {
+          run: r,
+          x,
+          y: sr,
+          nJudged: rr?.n_judged ?? 0,
+          nRollouts: rr?.n_rollouts ?? 0,
+          actionType: runActionType(r) || 'unknown',
+        }
+      })
+      .filter((p): p is NonNullable<typeof p> => p !== null)
+  }, [runs, xKey])
+
+  const W = 540
+  const H = 230
+  const padL = 46
+  const padR = 18
+  const padT = 18
+  const padB = 42
+  const plotW = W - padL - padR
+  const plotH = H - padT - padB
+  const gridCol = theme === 'dark' ? '#1e293b' : '#e2e8f0'
+  const textCol = theme === 'dark' ? '#94a3b8' : '#475569'
+
+  if (!pts.length) {
+    return (
+      <div className="text-xs text-slate-400 py-8 text-center">
+        No evaluated models available for cross-model comparison yet.
+      </div>
+    )
+  }
+
+  const xs = pts.map((p) => p.x)
+  let xMin = Math.min(...xs)
+  let xMax = Math.max(...xs)
+  if (xKey === 'z_min_err') {
+    xMin = Math.min(xMin, -25)
+    xMax = Math.max(xMax, 25)
+  }
+  const xPad = Math.max(xKey === 'val_mse' ? 0.005 : xKey === 'cv_actual' ? 0.1 : 5, (xMax - xMin) * 0.14)
+  xMin -= xPad
+  xMax += xPad
+
+  const xOf = (x: number) => padL + ((x - xMin) / (xMax - xMin)) * plotW
+  const yOf = (pct: number) => padT + plotH - (pct / 100) * plotH
+  const untestedY = H - 15
+
+  const colorOf = (at: string) =>
+    at === 'inverse_controller'
+      ? '#10b981'
+      : at === 'recorded' || at === 'recorded_action'
+      ? '#f43f5e'
+      : '#38bdf8'
+
+  const xLabel =
+    xKey === 'z_min_err'
+      ? 'Dry-Run Z-Min Error (mm) — 0 mm ideal'
+      : xKey === 'pos_mae'
+      ? '3D Pos MAE (mm) — lower is better'
+      : xKey === 'seam_pullback'
+      ? 'Seam Pullback (mm) — 0 mm ideal'
+      : xKey === 'cv_actual'
+      ? 'Speed CV — lower is smoother'
+      : 'Val Action MSE (norm.)'
+
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-1 bg-[#0b1120] p-0.5 rounded-lg border border-slate-800 w-fit">
+        {(
+          [
+            ['z_min_err', 'Z-Min Err'],
+            ['pos_mae', 'Pos MAE'],
+            ['seam_pullback', 'Pullback'],
+            ['cv_actual', 'Smooth CV'],
+            ['val_mse', 'Val MSE'],
+          ] as const
+        ).map(([k, lbl]) => (
+          <button
+            key={k}
+            type="button"
+            onClick={() => setXKey(k)}
+            className={`px-2 py-1 rounded text-[11px] font-bold cursor-pointer ${
+              xKey === k ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            {lbl}
+          </button>
+        ))}
+      </div>
+
+      <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-auto select-none">
+        {xKey === 'z_min_err' && (
+          <rect
+            x={Math.max(padL, xOf(-15))}
+            y={padT}
+            width={Math.max(0, Math.min(W - padR, xOf(18)) - Math.max(padL, xOf(-15)))}
+            height={plotH}
+            fill="#10b981"
+            opacity={0.08}
+          />
+        )}
+
+        {[0, 25, 50, 75, 100].map((v) => {
+          const y = yOf(v)
+          return (
+            <g key={v}>
+              <line x1={padL} x2={W - padR} y1={y} y2={y} stroke={gridCol} strokeWidth={1} />
+              <text x={padL - 6} y={y + 3.5} textAnchor="end" fontSize={9.5} fill={textCol} className="tabular-mono">
+                {v}%
+              </text>
+            </g>
+          )
+        })}
+
+        {(xKey === 'z_min_err' || xKey === 'seam_pullback') && xMin < 0 && xMax > 0 && (
+          <line x1={xOf(0)} x2={xOf(0)} y1={padT} y2={padT + plotH} stroke="#64748b" strokeDasharray="3 3" strokeWidth={1} />
+        )}
+
+        <line x1={padL} x2={W - padR} y1={untestedY - 9} y2={untestedY - 9} stroke={gridCol} strokeDasharray="2 3" />
+        <text x={padL} y={untestedY - 12} fontSize={8.5} fill={textCol}>
+          Not yet judged on real hardware:
+        </text>
+
+        {pts.map((p) => {
+          const cx = xOf(p.x)
+          const cy = p.y !== null ? yOf(p.y) : untestedY
+          const isSel = p.run.run_dir === selectedRunDir
+          const r = p.y !== null ? Math.min(11, 5 + Math.sqrt(p.nJudged) * 1.4) : 4.5
+          const col = colorOf(p.actionType)
+          return (
+            <g
+              key={p.run.run_dir}
+              onClick={() => onSelectRun(p.run.run_dir)}
+              className="cursor-pointer"
+            >
+              {isSel && <circle cx={cx} cy={cy} r={r + 4} fill="none" stroke="#fbbf24" strokeWidth={2} />}
+              <circle
+                cx={cx}
+                cy={cy}
+                r={r}
+                fill={col}
+                fillOpacity={p.y !== null ? 0.85 : 0.45}
+                stroke={theme === 'dark' ? '#0b1120' : '#ffffff'}
+                strokeWidth={1.5}
+              >
+                <title>
+                  {runDisplayName(p.run)} | {xKey}={p.x.toFixed(2)} | Real:{' '}
+                  {p.y !== null ? `${p.y.toFixed(0)}% (n=${p.nJudged})` : 'untested / unlabelled'}
+                </title>
+              </circle>
+              <text
+                x={cx}
+                y={cy - r - 3}
+                textAnchor="middle"
+                fontSize={8.5}
+                fontWeight={isSel ? 700 : 500}
+                fill={isSel ? '#fbbf24' : textCol}
+                className="tabular-mono"
+              >
+                {runShortLabel(p.run)}
+              </text>
+            </g>
+          )
+        })}
+
+        {[0, 0.25, 0.5, 0.75, 1].map((f) => {
+          const xv = xMin + (xMax - xMin) * f
+          return (
+            <text
+              key={f}
+              x={xOf(xv)}
+              y={padT + plotH + 12}
+              textAnchor="middle"
+              fontSize={9}
+              fill={textCol}
+              className="tabular-mono"
+            >
+              {xv.toFixed(xKey === 'val_mse' ? 3 : xKey === 'cv_actual' ? 2 : 0)}
+            </text>
+          )
+        })}
+      </svg>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-400">
+        <span>{xLabel}</span>
+        <div className="flex items-center gap-3">
+          <span className="flex items-center gap-1">
+            <span className="inline-block w-2 h-2 rounded-full bg-sky-400" /> state+1
+          </span>
+          <span className="flex items-center gap-1">
+            <span className="inline-block w-2 h-2 rounded-full bg-rose-500" /> recorded
+          </span>
+          <span className="flex items-center gap-1">
+            <span className="inline-block w-2 h-2 rounded-full bg-emerald-500" /> inv_ctrl
+          </span>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+// ============================================================================
+// Main EvalTab Component
+// ============================================================================
+export const EvalTab: React.FC<Props> = ({ theme, initialRunDir, onUseInDeploy, onToast }) => {
+  const [overview, setOverview] = useState<EvalOverviewResponse | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [selectedRunDir, setSelectedRunDir] = useState<string | null>(initialRunDir ?? null)
+  const [search, setSearch] = useState('')
+  const [filterMode, setFilterMode] = useState<'all' | 'evaluated' | 'with_rollouts'>('all')
+
+  const [traces, setTraces] = useState<EvalTracesResponse['data'] | null>(null)
+  const [tracesLoading, setTracesLoading] = useState(false)
+
+  const [evalLogs, setEvalLogs] = useState<Array<{ id: number; t: number; line: string }>>([])
+  const [showLogs, setShowLogs] = useState(false)
+  const [startingEval, setStartingEval] = useState(false)
+  const evalSeqRef = useRef(0)
+  const prevRunningRef = useRef(false)
+
+  const loadOverview = useCallback(async () => {
+    try {
+      const res = await apiGet<EvalOverviewResponse>('/api/eval/overview')
+      setOverview(res)
+      setSelectedRunDir((prev) => {
+        if (prev && res.runs.some((r) => r.run_dir === prev)) return prev
+        return res.runs[0]?.run_dir ?? null
+      })
+    } catch (e) {
+      onToast((e as Error).message, true)
+    } finally {
+      setLoading(false)
+    }
+  }, [onToast])
+
+  useEffect(() => {
+    loadOverview()
+  }, [loadOverview])
+
+  useEffect(() => {
+    if (initialRunDir) {
+      setSelectedRunDir(initialRunDir)
+    }
+  }, [initialRunDir])
+
+  const selectedRun = useMemo(
+    () => overview?.runs.find((r) => r.run_dir === selectedRunDir) ?? overview?.runs[0] ?? null,
+    [overview, selectedRunDir],
+  )
+
+  useEffect(() => {
+    let cancelled = false
+    if (!selectedRun || !selectedRun.has_traces) {
+      setTraces(null)
+      return
+    }
+    setTracesLoading(true)
+    apiGet<EvalTracesResponse>(`/api/eval/traces?run_dir=${encodeURIComponent(selectedRun.run_dir)}`)
+      .then((res) => {
+        if (!cancelled) setTraces(res.data)
+      })
+      .catch(() => {
+        if (!cancelled) setTraces(null)
+      })
+      .finally(() => {
+        if (!cancelled) setTracesLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [selectedRun?.run_dir, selectedRun?.has_traces, selectedRun?.eval_summary?.evaluated_at])
+
+  const evalRunning = Boolean(overview?.eval_process?.running)
+  useEffect(() => {
+    let cancelled = false
+    const poll = async () => {
+      try {
+        const [ov, logRes] = await Promise.all([
+          apiGet<EvalOverviewResponse>('/api/eval/overview'),
+          apiGet<{ seq: number; lines: Array<{ id: number; t: number; line: string }> }>(
+            `/api/logs/eval?since=${evalSeqRef.current}`,
+          ),
+        ])
+        if (cancelled) return
+        setOverview(ov)
+        if (logRes.seq < evalSeqRef.current) {
+          setEvalLogs(logRes.lines)
+          evalSeqRef.current = logRes.seq
+        } else if (logRes.lines.length > 0) {
+          setEvalLogs((prev) => [...prev, ...logRes.lines].slice(-400))
+          evalSeqRef.current = logRes.seq
+        }
+        if (prevRunningRef.current && !ov.eval_process?.running) {
+          onToast('Offline evaluation completed')
+        }
+        prevRunningRef.current = Boolean(ov.eval_process?.running)
+      } catch {}
+    }
+    if (!evalRunning && !showLogs) return
+    const id = window.setInterval(poll, 1500)
+    return () => {
+      cancelled = true
+      window.clearInterval(id)
+    }
+  }, [evalRunning, showLogs, onToast])
+
+  const triggerEval = async (runDir: string) => {
+    setStartingEval(true)
+    try {
+      await apiPost('/api/eval/run', { run_dir: runDir, n_batches: 24, ablate_batches: 16, dryrun_episodes: 3 })
+      setShowLogs(true)
+      prevRunningRef.current = true
+      onToast('Offline evaluation started (no hardware)')
+      await loadOverview()
+    } catch (e) {
+      onToast((e as Error).message, true)
+    } finally {
+      setStartingEval(false)
+    }
+  }
+
+  const stopEval = async () => {
+    try {
+      await apiPost('/api/eval/stop')
+      onToast('Offline evaluation stopped')
+      await loadOverview()
+    } catch (e) {
+      onToast((e as Error).message, true)
+    }
+  }
+
+  const filteredRuns = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    return (overview?.runs ?? []).filter((r) => {
+      if (filterMode === 'evaluated' && !r.has_eval) return false
+      if (filterMode === 'with_rollouts' && !r.real_rollouts) return false
+      if (
+        q &&
+        !runDisplayName(r).toLowerCase().includes(q) &&
+        !r.run_name.toLowerCase().includes(q) &&
+        !r.task_name.toLowerCase().includes(q)
+      ) {
+        return false
+      }
+      return true
+    })
+  }, [overview, search, filterMode])
+
+  const ev = selectedRun?.eval_summary ?? null
+  const gate = ev?.gate ?? null
+  const rr = selectedRun?.real_rollouts ?? null
+  const cl = ev?.dryrun?.closed_loop ?? null
+  const ol = ev?.dryrun?.open_loop ?? null
+  const selActionType = selectedRun ? runActionType(selectedRun) : null
+
+  return (
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+      {/* LEFT SIDEBAR: Model Selector */}
+      <aside className="lg:col-span-3 space-y-3">
+        <div className="bg-[#131c31] rounded-2xl border border-[#23324d] p-3.5 shadow-lg space-y-3">
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="text-sm font-bold text-slate-100">Models ({overview?.n_total ?? 0})</h2>
+              <p className="text-[11px] text-slate-400">
+                {overview?.n_evaluated ?? 0} evaluated · {overview?.n_with_real_rollouts ?? 0} with rollouts
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={loadOverview}
+              className="px-2 py-1 rounded-lg text-[11px] font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 cursor-pointer"
+            >
+              Reload
+            </button>
+          </div>
+
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Filter models…"
+            className="w-full bg-[#0b1120] border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-100"
+          />
+
+          <div className="grid grid-cols-3 gap-1 bg-[#0b1120] p-0.5 rounded-lg border border-slate-800">
+            {(
+              [
+                ['all', 'All'],
+                ['evaluated', 'Evaluated'],
+                ['with_rollouts', 'Real'],
+              ] as const
+            ).map(([k, lbl]) => (
+              <button
+                key={k}
+                type="button"
+                onClick={() => setFilterMode(k)}
+                className={`py-1 rounded text-[11px] font-bold cursor-pointer ${
+                  filterMode === k ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+
+          <div className="space-y-1.5 max-h-[640px] overflow-y-auto pr-1">
+            {loading && <div className="text-xs text-slate-400 py-6 text-center">Loading models…</div>}
+            {!loading &&
+              filteredRuns.map((r) => {
+                const active = selectedRun?.run_dir === r.run_dir
+                const g = r.eval_summary?.gate?.status ?? null
+                const at = runActionType(r)
+                const atBadge = actionTypeBadge(at)
+                const real = r.real_rollouts
+                const srPct =
+                  real && real.n_judged > 0 && real.success_rate !== null
+                    ? `${Math.round(real.success_rate * 100)}%`
+                    : null
+
+                return (
+                  <button
+                    key={r.run_dir}
+                    type="button"
+                    onClick={() => setSelectedRunDir(r.run_dir)}
+                    title={r.run_name}
+                    className={`w-full text-left p-2.5 rounded-xl border transition cursor-pointer ${
+                      active
+                        ? 'bg-sky-950/50 border-sky-500 shadow-[0_0_0_1px_rgba(56,189,248,0.35)]'
+                        : 'bg-[#0b1120]/75 border-slate-800 hover:border-slate-600'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="text-xs font-bold text-slate-100 truncate">{runDisplayName(r)}</span>
+                      <span className={`px-1.5 py-0.5 rounded-full text-[9.5px] font-extrabold border shrink-0 ${gatePillClass(g)}`}>
+                        {g ?? 'OPEN'}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1 mt-1.5">
+                      {at && (
+                        <span className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold border ${atBadge.cls}`}>
+                          {atBadge.label}
+                        </span>
+                      )}
+                      <span className="px-1.5 py-0.5 rounded text-[9.5px] font-bold border bg-slate-900 border-slate-700 text-slate-300">
+                        {r.suggested_mode === 'deploy_relative' ? 'REL' : 'ABS'}
+                      </span>
+                      {real && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold border tabular-mono ${
+                            srPct !== null && (real.success_rate ?? 0) >= 0.7
+                              ? 'bg-emerald-950/70 border-emerald-600/60 text-emerald-300'
+                              : srPct !== null && (real.success_rate ?? 0) < 0.35
+                              ? 'bg-red-950/70 border-red-600/60 text-red-300'
+                              : 'bg-amber-950/70 border-amber-600/60 text-amber-300'
+                          }`}
+                        >
+                          Real {real.n_judged > 0 ? `${real.n_success}/${real.n_judged}` : `${real.n_rollouts}×`}
+                        </span>
+                      )}
+                    </div>
+
+                    {r.eval_summary && (
+                      <div className="flex items-center justify-between text-[10px] text-slate-400 tabular-mono mt-1.5">
+                        <span>Pos {fmtNum(r.eval_summary.best_pos_mae_mm, 1, 'mm')}</span>
+                        <span>Z_err {fmtSigned(r.eval_summary.dryrun?.closed_loop?.z_min_err_p50_mm, 1, 'mm')}</span>
+                      </div>
+                    )}
+                  </button>
+                )
+              })}
+          </div>
+        </div>
+
+        {(evalRunning || evalLogs.length > 0) && (
+          <div className="bg-[#131c31] rounded-2xl border border-[#23324d] p-3 space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold text-slate-200">
+                {evalRunning ? 'Evaluation Running…' : 'Last Eval Log'}
+              </span>
+              <div className="flex items-center gap-1.5">
+                {evalRunning && (
+                  <button
+                    type="button"
+                    onClick={stopEval}
+                    className="px-2 py-0.5 rounded text-[10px] font-bold bg-red-600 text-white cursor-pointer"
+                  >
+                    Stop
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowLogs((s) => !s)}
+                  className="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-800 text-slate-300 cursor-pointer"
+                >
+                  {showLogs ? 'Hide' : 'Logs'}
+                </button>
+              </div>
+            </div>
+            {showLogs && (
+              <div className="bg-[#090e1a] border border-slate-800 rounded-lg p-2 max-h-48 overflow-y-auto text-[10px] tabular-mono text-slate-300 space-y-0.5">
+                {evalLogs.slice(-60).map((l) => (
+                  <div key={l.id} className="whitespace-pre-wrap break-all">
+                    {l.line}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </aside>
+
+      {/* RIGHT MAIN AREA */}
+      <section className="lg:col-span-9 space-y-4">
+        {!selectedRun ? (
+          <div className="bg-[#131c31] rounded-2xl border border-[#23324d] p-10 text-center text-sm text-slate-400">
+            Select a model on the left.
+          </div>
+        ) : (
+          <>
+            {/* Header Bar */}
+            <div className="bg-[#131c31] rounded-2xl border border-[#23324d] p-4 shadow-lg flex flex-wrap items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-base font-extrabold text-slate-100 truncate">{runDisplayName(selectedRun)}</h2>
+                  <span className={`px-2.5 py-0.5 rounded-full text-xs font-extrabold border ${gatePillClass(gate?.status)}`}>
+                    {gate ? `GATE: ${gate.status}` : 'NOT EVALUATED'}
+                  </span>
+                  {selActionType && (
+                    <span className={`px-2 py-0.5 rounded-full text-[11px] font-bold border ${actionTypeBadge(selActionType).cls}`}>
+                      {actionTypeBadge(selActionType).label}
+                    </span>
+                  )}
+                  <span className="px-2 py-0.5 rounded-full text-[11px] font-bold border bg-slate-900 border-slate-700 text-slate-300">
+                    {ev ? (ev.is_relative ? 'RELATIVE' : 'ABSOLUTE') : selectedRun.suggested_mode === 'deploy_relative' ? 'RELATIVE' : 'ABSOLUTE'}
+                  </span>
+                  {ev && (
+                    <span className="text-[11px] text-slate-400 tabular-mono">
+                      To={ev.n_obs_steps ?? '?'} · Ta={ev.n_action_steps ?? '?'} · H={ev.horizon ?? '?'}
+                    </span>
+                  )}
+                </div>
+                <div className="text-[11px] text-slate-400 tabular-mono mt-1 truncate" title={selectedRun.run_name}>
+                  {ev?.best_ckpt ? `Best: ${ev.best_ckpt} (Ep ${ev.best_epoch})` : selectedRun.run_name}
+                  {ev?.evaluated_at ? ` · Eval: ${ev.evaluated_at}` : ''}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={evalRunning || startingEval}
+                  onClick={() => triggerEval(selectedRun.run_dir)}
+                  className="px-3 py-2 rounded-xl text-xs font-bold bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white shadow cursor-pointer"
+                >
+                  {evalRunning ? 'Running Eval…' : selectedRun.has_eval ? 'Re-Run Offline Eval' : 'Run Offline Eval'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onUseInDeploy(selectedRun)}
+                  className="px-3 py-2 rounded-xl text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 cursor-pointer"
+                >
+                  Load in Deploy →
+                </button>
+              </div>
+            </div>
+
+            {/* TOP ROW: 4 Rollout Gate Tiles + Paired Real Hardware Rollouts Card */}
+            <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
+              {/* 4 Gate Tiles */}
+              <div className="xl:col-span-8 bg-[#131c31] rounded-2xl border border-[#23324d] p-4 shadow-lg space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                    Pre-Rollout Gate (Offline Hardware-Free Check)
+                  </h3>
+                  {ev?.elapsed_sec && (
+                    <span className="text-[11px] text-slate-500 tabular-mono">Runtime {ev.elapsed_sec.toFixed(0)}s</span>
+                  )}
+                </div>
+
+                {!ev ? (
+                  <div className="py-6 text-center space-y-2">
+                    <p className="text-xs text-slate-400">
+                      No `eval_summary.json` found for this model yet. Click "Run Offline Eval" above to execute all 5 check modules.
+                    </p>
+                  </div>
+                ) : (
+                  <>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                      {/* Safety */}
+                      <div className={`rounded-xl border p-3 ${gateTileBg(gate?.tiles.safety)}`}>
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-bold text-slate-300">Safety</span>
+                          <span className={`px-1.5 py-0.5 rounded text-[9.5px] font-extrabold border ${gatePillClass(gate?.tiles.safety)}`}>
+                            {gate?.tiles.safety ?? '–'}
+                          </span>
+                        </div>
+                        <div className="text-lg font-extrabold text-slate-100 tabular-mono mt-1.5">
+                          {fmtSigned(cl?.z_min_err_p50_mm, 1, ' mm')}
+                        </div>
+                        <div className="text-[10px] text-slate-400 tabular-mono mt-0.5">
+                          OL: {fmtSigned(ol?.z_min_err_min_mm, 1, 'mm')} · WS: {cl?.workspace_violations ?? 0}
+                        </div>
+                      </div>
+
+                      {/* Smoothness */}
+                      <div className={`rounded-xl border p-3 ${gateTileBg(gate?.tiles.smoothness)}`}>
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-bold text-slate-300">Smoothness</span>
+                          <span className={`px-1.5 py-0.5 rounded text-[9.5px] font-extrabold border ${gatePillClass(gate?.tiles.smoothness)}`}>
+                            {gate?.tiles.smoothness ?? '–'}
+                          </span>
+                        </div>
+                        <div className="text-lg font-extrabold text-slate-100 tabular-mono mt-1.5">
+                          {fmtSigned(cl?.seam_pullback_p50_mm, 1, ' mm')}
+                        </div>
+                        <div className="text-[10px] text-slate-400 tabular-mono mt-0.5">
+                          CV {fmtNum(cl?.cv_actual, 2)} · Spd {fmtNum(cl?.speed_ratio, 2, '×')}
+                        </div>
+                      </div>
+
+                      {/* Accuracy */}
+                      <div className={`rounded-xl border p-3 ${gateTileBg(gate?.tiles.accuracy)}`}>
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-bold text-slate-300">Accuracy</span>
+                          <span className={`px-1.5 py-0.5 rounded text-[9.5px] font-extrabold border ${gatePillClass(gate?.tiles.accuracy)}`}>
+                            {gate?.tiles.accuracy ?? '–'}
+                          </span>
+                        </div>
+                        <div className="text-lg font-extrabold text-slate-100 tabular-mono mt-1.5">
+                          {fmtNum(ev.best_pos_mae_mm, 1, ' mm')}
+                        </div>
+                        <div className="text-[10px] text-slate-400 tabular-mono mt-0.5">
+                          Hand {fmtNum(ev.best_hand_mae_deg, 1, '°')} · Std {fmtNum(ev.sample_consistency?.seed_std_pos_mean_mm, 1, 'mm')}
+                        </div>
+                      </div>
+
+                      {/* Latency */}
+                      <div className={`rounded-xl border p-3 ${gateTileBg(gate?.tiles.latency)}`}>
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-bold text-slate-300">Latency</span>
+                          <span className={`px-1.5 py-0.5 rounded text-[9.5px] font-extrabold border ${gatePillClass(gate?.tiles.latency)}`}>
+                            {gate?.tiles.latency ?? '–'}
+                          </span>
+                        </div>
+                        <div className="text-lg font-extrabold text-slate-100 tabular-mono mt-1.5">
+                          {fmtNum(ev.latency?.infer_p50_ms, 0, ' ms')}
+                        </div>
+                        <div className="text-[10px] text-slate-400 tabular-mono mt-0.5">
+                          p95 {fmtNum(ev.latency?.infer_p95_ms, 0, 'ms')} ·{' '}
+                          {ev.latency?.infer_p50_ms !== null && ev.latency?.infer_p50_ms !== undefined
+                            ? `${Math.round((ev.latency.infer_p50_ms / 800) * 100)}% budget`
+                            : '–'}
+                        </div>
+                      </div>
+                    </div>
+
+                    {gate?.reasons && gate.reasons.length > 0 && (
+                      <div
+                        className={`rounded-xl border px-3 py-2 text-xs space-y-0.5 ${
+                          gate.status === 'FAIL'
+                            ? 'bg-red-950/35 border-red-600/50 text-red-200'
+                            : 'bg-amber-950/30 border-amber-500/50 text-amber-200'
+                        }`}
+                      >
+                        {gate.reasons.map((r, i) => (
+                          <div key={i}>• {r}</div>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+
+              {/* Paired Real Hardware Rollouts Card */}
+              <div className="xl:col-span-4 bg-[#131c31] rounded-2xl border border-[#23324d] p-4 shadow-lg flex flex-col justify-between space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                    Real Hardware Rollouts
+                  </h3>
+                  {rr && (
+                    <span className="text-[10px] text-slate-400 tabular-mono">
+                      {rr.groups.length} {rr.groups.length === 1 ? 'group' : 'groups'}
+                    </span>
+                  )}
+                </div>
+
+                {!rr ? (
+                  <div className="flex-1 flex flex-col items-center justify-center text-center py-4 space-y-1">
+                    <div className="text-xs font-semibold text-slate-300">No real rollouts yet</div>
+                    <div className="text-[11px] text-slate-500">
+                      Once tested with `log_rollout.py` and labelled, real results automatically appear here.
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    <div className="flex items-center gap-3">
+                      <div
+                        className={`w-16 h-16 rounded-2xl border flex flex-col items-center justify-center shrink-0 ${
+                          rr.success_rate === null
+                            ? 'bg-slate-900 border-slate-700 text-slate-300'
+                            : rr.success_rate >= 0.7
+                            ? 'bg-emerald-950/60 border-emerald-500/70 text-emerald-300'
+                            : rr.success_rate >= 0.35
+                            ? 'bg-amber-950/60 border-amber-500/70 text-amber-300'
+                            : 'bg-red-950/60 border-red-500/70 text-red-300'
+                        }`}
+                      >
+                        <span className="text-lg font-extrabold tabular-mono">
+                          {rr.success_rate !== null ? `${Math.round(rr.success_rate * 100)}%` : '–'}
+                        </span>
+                        <span className="text-[9.5px] opacity-80 tabular-mono">
+                          {rr.n_judged > 0 ? `${rr.n_success}/${rr.n_judged}` : `${rr.n_rollouts} open`}
+                        </span>
+                      </div>
+                      <div className="space-y-1 text-xs min-w-0">
+                        <div className="flex flex-wrap gap-1.5 tabular-mono text-[11px]">
+                          <span className="text-emerald-400 font-bold">{rr.n_success} ✓</span>
+                          {rr.n_partial > 0 && <span className="text-amber-400 font-bold">{rr.n_partial} ~</span>}
+                          <span className="text-red-400 font-bold">{rr.n_fail} ✕</span>
+                          {rr.n_unlabelled > 0 && <span className="text-slate-400">{rr.n_unlabelled} open</span>}
+                        </div>
+                        <div className="flex flex-wrap gap-1">
+                          {Object.entries(rr.failure_modes)
+                            .sort((a, b) => b[1] - a[1])
+                            .slice(0, 3)
+                            .map(([fm, cnt]) => (
+                              <span
+                                key={fm}
+                                className="px-1.5 py-0.5 rounded bg-red-950/50 border border-red-800/60 text-red-300 text-[10px] tabular-mono"
+                              >
+                                {fm}: {cnt}
+                              </span>
+                            ))}
+                        </div>
+                        {(rr.behavior_means.smoothness !== null || rr.behavior_means.accuracy !== null) && (
+                          <div className="text-[10px] text-slate-400 tabular-mono">
+                            Smooth: {fmtNum(rr.behavior_means.smoothness, 1)}/2 · Acc: {fmtNum(rr.behavior_means.accuracy, 1)}/2
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="text-[10px] text-slate-500 tabular-mono truncate" title={rr.groups.join(', ')}>
+                      Groups: {rr.groups.join(', ')}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* DRTC/RTC + FZI Dry-Run Trajectory Overlay */}
+            <div className="bg-[#131c31] rounded-2xl border border-[#23324d] p-4 shadow-lg space-y-2">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-100">DRTC/RTC + FZI Plant Dry-Run (Held-Out Val Episodes)</h3>
+                  <p className="text-[11px] text-slate-400">
+                    Checks floor overshoot (Z-min), chunk seam pullback, and start-stop speed dips before robot deployment
+                  </p>
+                </div>
+              </div>
+              <DryRunTrajectoryChart traces={traces} loading={tracesLoading} theme={theme} />
+            </div>
+
+            {/* 2-Column Visual Charts: Epoch Sweep + Modality Sensitivity */}
+            <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
+              <div className="xl:col-span-7 bg-[#131c31] rounded-2xl border border-[#23324d] p-4 shadow-lg space-y-2">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-100">Checkpoint Epoch Sweep</h3>
+                  <p className="text-[11px] text-slate-400">
+                    Physical accuracy across saved epochs including task phases and robot-tested checkpoints
+                  </p>
+                </div>
+                <EpochSweepChart
+                  rows={ev?.checkpoints ?? []}
+                  bestEpoch={ev?.best_epoch ?? null}
+                  realByCkpt={rr?.by_ckpt}
+                  theme={theme}
+                />
+              </div>
+
+              <div className="xl:col-span-5 bg-[#131c31] rounded-2xl border border-[#23324d] p-4 shadow-lg space-y-2">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-100">Modality Sensitivity</h3>
+                  <p className="text-[11px] text-slate-400">
+                    Error ratio under corrupted input (1.0× = model ignores this modality)
+                  </p>
+                </div>
+                <ModalityAblationChart ablation={ev?.modality_ablation_on_best ?? {}} />
+              </div>
+            </div>
+
+            {/* Cross-Model Offline <-> Real Correlation Scatter */}
+            <div className="bg-[#131c31] rounded-2xl border border-[#23324d] p-4 shadow-lg space-y-2">
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-100">Model Comparison: Offline Metric ↔ Real Rollout Success Rate</h3>
+                  <p className="text-[11px] text-slate-400">
+                    Click any point to inspect that model · green band = safe Z corridor (-15..+18 mm)
+                  </p>
+                </div>
+              </div>
+              <OfflineRealScatterChart
+                runs={overview?.runs ?? []}
+                selectedRunDir={selectedRun.run_dir}
+                onSelectRun={setSelectedRunDir}
+                theme={theme}
+              />
+            </div>
+          </>
+        )}
+      </section>
+    </div>
+  )
+}

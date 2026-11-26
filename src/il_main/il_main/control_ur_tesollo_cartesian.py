@@ -41,9 +41,14 @@ import rclpy
 from builtin_interfaces.msg import Duration as DurationMsg
 from geometry_msgs.msg import PoseStamped
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import Bool, Float64MultiArray, String
 from tf2_ros import Buffer, TransformListener
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
+try:
+    from ur_dashboard_msgs.msg import SafetyMode
+except ImportError:
+    SafetyMode = None
 
 # ---------------------------------------------------------------------------
 # Workspace bounds
@@ -178,7 +183,30 @@ HAND_OPEN_DURATION_S = 2.5
 # ample headroom.
 APPROACH_SPEED_MPS = 0.15
 APPROACH_ROT_RAD_S = 0.4       # rad/s on the quaternion geodesic
-APPROACH_DONE_M = 0.015        # within 15 mm of target -> ramp is over
+APPROACH_DONE_M = 0.015        # within 15 mm of target -> ramp/settle is over
+APPROACH_DONE_RAD = math.radians(3.0)  # within 3 deg of target orientation
+APPROACH_SETTLE_TIMEOUT_S = 10.0       # max seconds to wait for real TF settling
+
+# Safety interlock: UR driver status topics + live tracking-error abort guard.
+ROBOT_PROGRAM_RUNNING_TOPIC = "/io_and_status_controller/robot_program_running"
+ROBOT_SAFETY_MODE_TOPIC = "/io_and_status_controller/safety_mode"
+# SafetyMode.NORMAL (1) and SafetyMode.REDUCED (2) are the only runnable modes.
+SAFE_SAFETY_MODES = (1, 2)
+# Secondary guard if io_and_status_controller is absent: abort active control
+# when live TF diverges far from the commanded pose (e.g. manual move / stall).
+TRACKING_ERROR_ABORT_M = 0.25
+TRACKING_ERROR_ABORT_RAD = math.radians(45.0)
+
+
+def _quat_angle_rad(q1: np.ndarray, q2: np.ndarray) -> float:
+    """Geodesic angular difference in radians between two xyzw quaternions."""
+    n1 = float(np.linalg.norm(q1))
+    n2 = float(np.linalg.norm(q2))
+    if n1 <= 0.0 or n2 <= 0.0:
+        return 0.0
+    dot = abs(float(np.dot(q1 / n1, q2 / n2)))
+    dot = min(1.0, max(0.0, dot))
+    return 2.0 * math.acos(dot)
 
 
 class TesolloCartesianExecutor(Node):
@@ -223,6 +251,12 @@ class TesolloCartesianExecutor(Node):
         self._current_pos_name: Optional[str] = None
         self._current_pos_height: str = "mitte"
         self._hand_open_deadline: float = 0.0
+        self._approach_settle_start: float = 0.0
+
+        # --- UR Safety / Program-Running Interlock ---
+        # Defaults to True so setups without io_and_status_controller still work.
+        self._robot_program_running: bool = True
+        self._safety_ok: bool = True
 
         # --- Subscribers ---
         self.create_subscription(
@@ -235,10 +269,24 @@ class TesolloCartesianExecutor(Node):
         self.create_subscription(
             String, "/rollout_gate_cmd", self._rollout_gate_cmd_cb, 10)
 
+        latched_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        self.create_subscription(
+            Bool, ROBOT_PROGRAM_RUNNING_TOPIC,
+            self._robot_program_running_cb, latched_qos)
+        if SafetyMode is not None:
+            self.create_subscription(
+                SafetyMode, ROBOT_SAFETY_MODE_TOPIC,
+                self._safety_mode_cb, latched_qos)
+
         self._exec_timer = self.create_timer(
             1.0 / CONTROL_HZ, self._execute_step)
         self._status_timer = self.create_timer(
-            1.0 / 10.0, self._publish_buffer_status)
+            1.0 / CONTROL_HZ, self._publish_buffer_status)
         self._telemetry_timer = self.create_timer(5.0, self._log_telemetry)
 
         self._last_chunk_wall = 0.0
@@ -290,14 +338,62 @@ class TesolloCartesianExecutor(Node):
         self.hand_pub.publish(msg)
 
     # ------------------------------------------------------------------
+    # UR safety / program-running interlock
+    # ------------------------------------------------------------------
+
+    def _is_robot_runnable(self) -> bool:
+        return self._robot_program_running and self._safety_ok
+
+    def _robot_program_running_cb(self, msg: Bool):
+        was_running = self._robot_program_running
+        self._robot_program_running = bool(msg.data)
+        if not self._robot_program_running:
+            if self.policy_active or self._approaching_start_pos:
+                self._deactivate(
+                    "Robot program stopped (E-stop / pause) - policy deactivated.")
+            elif was_running:
+                self.get_logger().warn(
+                    "UR External Control stopped; holding live pose until resumed.")
+                current = self._read_current_pose(timeout_s=0.0)
+                if current is not None:
+                    self._publish_target_pose(current)
+        elif not was_running:
+            self.get_logger().info(
+                "UR External Control resumed (policy remains INACTIVE until explicitly started).")
+
+    def _safety_mode_cb(self, msg):
+        was_ok = self._safety_ok
+        self._safety_ok = int(msg.mode) in SAFE_SAFETY_MODES
+        if not self._safety_ok:
+            if self.policy_active or self._approaching_start_pos:
+                self._deactivate(
+                    f"UR safety stop (mode={msg.mode}) - policy deactivated.")
+            elif was_ok:
+                self.get_logger().warn(
+                    f"UR safety mode={msg.mode}; blocking activation until NORMAL.")
+                current = self._read_current_pose(timeout_s=0.0)
+                if current is not None:
+                    self._publish_target_pose(current)
+        elif not was_ok:
+            self.get_logger().info(
+                f"UR safety mode restored (mode={msg.mode}).")
+
+    # ------------------------------------------------------------------
     # Gate callbacks
     # ------------------------------------------------------------------
 
     def _policy_gate_cb(self, msg: Bool):
         if msg.data and not self.policy_active:
+            if not self._is_robot_runnable():
+                self.get_logger().warn(
+                    "Ignoring /policy_gate=True: UR program is stopped or safety stop active.")
+                self._publish_rollout_status(
+                    "error", "UR program stopped or safety stop active")
+                return
             self._approaching_start_pos = False
             self._start_target_pose = None
             self._hand_open_deadline = 0.0
+            self._approach_settle_start = 0.0
             self.policy_active = True
             self.pose_smoother.reset()
             self.hand_smoother.reset()
@@ -376,6 +472,13 @@ class TesolloCartesianExecutor(Node):
             elif ":" in pos_str:
                 pos_str, height_str = pos_str.split(":", 1)
 
+        if not self._is_robot_runnable():
+            self.get_logger().warn(
+                f"[RolloutGate] Ignoring '{text}': UR program is stopped or safety stop active.")
+            self._publish_rollout_status(
+                "error", "UR program stopped or safety stop active")
+            return
+
         try:
             target_pose = get_start_pose(pos_str, height=height_str)
         except Exception as e:
@@ -403,6 +506,7 @@ class TesolloCartesianExecutor(Node):
         self._current_pos_height = height_str
         self._rollout_auto_activate = auto_activate
         self._approaching_start_pos = True
+        self._approach_settle_start = 0.0
         self.policy_active = False
         self.schedule.flush()
         self.pose_smoother.reset()
@@ -431,6 +535,7 @@ class TesolloCartesianExecutor(Node):
         self._approaching_start_pos = False
         self._start_target_pose = None
         self._hand_open_deadline = 0.0
+        self._approach_settle_start = 0.0
         self.policy_active = False
         self.schedule.flush()
         self.pose_smoother.reset()
@@ -441,6 +546,11 @@ class TesolloCartesianExecutor(Node):
         self._hand_initialised = False
         # The hand is deliberately NOT sent anywhere on deactivation: it may be
         # holding the foil, and opening here would drop it.
+        # Immediately pin /target_frame to live TF so the cartesian controller
+        # does not hold a stale setpoint between ticks.
+        current = self._read_current_pose(timeout_s=0.0)
+        if current is not None:
+            self._publish_target_pose(current)
         self.get_logger().info(reason)
         self._publish_rollout_status("inactive", reason)
 
@@ -487,12 +597,24 @@ class TesolloCartesianExecutor(Node):
             actions, timestamp, anchor_step=anchor)
         if installed > 0:
             self._last_chunk_wall = timestamp
+            self._publish_buffer_status()
 
     # ------------------------------------------------------------------
     # Fixed-rate execution
     # ------------------------------------------------------------------
 
     def _execute_step(self):
+        # 0. Safety interlock: never command motion while UR program is stopped / unsafe.
+        if not self._is_robot_runnable():
+            if self.policy_active or self._approaching_start_pos:
+                self._deactivate(
+                    "Robot program stopped / safety stop active - policy deactivated.")
+            else:
+                current = self._read_current_pose(timeout_s=0.0)
+                if current is not None:
+                    self._publish_target_pose(current)
+            return
+
         # 1. Approach defined rollout start position (P1..P5)
         if self._approaching_start_pos and self._start_target_pose is not None:
             if self._last_pose is None:
@@ -500,57 +622,121 @@ class TesolloCartesianExecutor(Node):
                 if self._last_pose is None:
                     return
 
-            gap = self._start_target_pose[:3] - self._last_pose[:3]
-            dist = float(np.linalg.norm(gap))
+            cmd_gap = self._start_target_pose[:3] - self._last_pose[:3]
+            cmd_dist = float(np.linalg.norm(cmd_gap))
+            cmd_rot_err = _quat_angle_rad(
+                self._start_target_pose[3:7], self._last_pose[3:7])
 
-            if dist < APPROACH_DONE_M:
-                remaining_hand_s = self._hand_open_deadline - time.monotonic()
-                if remaining_hand_s > 0.0:
-                    if self._validate_cartesian(self._start_target_pose):
-                        self._publish_target_pose(self._start_target_pose)
-                        self._last_pose = self._start_target_pose.copy()
-                    self.get_logger().info(
-                        f"[RolloutGate] Start pose reached; waiting {remaining_hand_s:.1f}s "
-                        f"for hand to finish opening...",
-                        throttle_duration_sec=1.0)
-                    self._publish_rollout_status("moving", f"hand:{remaining_hand_s:.1f}s")
-                    return
-
-                # Target start position reached AND hand open duration elapsed!
-                self._approaching_start_pos = False
-                self._start_target_pose = None
-                self._hand_open_deadline = 0.0
-                self._approaching = True
-                self._last_pose = self._read_current_pose()
-                if self._rollout_auto_activate:
-                    self.policy_active = True
-                    self.get_logger().info(
-                        f"[RolloutGate] Reached start position {self._current_pos_name} "
-                        f"({dist * 1000:.0f} mm residual). Policy ACTIVE!")
-                    self._publish_rollout_status("active", f"{self._current_pos_name}")
-                else:
-                    self.policy_active = False
-                    self.get_logger().info(
-                        f"[RolloutGate] Reached start position {self._current_pos_name} "
-                        f"({dist * 1000:.0f} mm residual). Ready (waiting for gate).")
-                    self._publish_rollout_status("ready", f"{self._current_pos_name}")
+            # Phase 1: ramp the commanded setpoint smoothly in both XYZ and rotation.
+            if cmd_dist >= APPROACH_DONE_M or cmd_rot_err >= APPROACH_DONE_RAD:
+                limited = self._approach_limit(self._start_target_pose)
+                if self._validate_cartesian(limited):
+                    self._publish_target_pose(limited)
+                    self._last_pose = limited.copy()
+                    self._publish_rollout_status("moving", f"{cmd_dist:.3f}")
                 return
 
-            limited = self._approach_limit(self._start_target_pose)
-            if self._validate_cartesian(limited):
-                self._publish_target_pose(limited)
-                self._last_pose = limited.copy()
-                self._publish_rollout_status("moving", f"{dist:.3f}")
+            # Phase 2: commanded ramp reached target; keep publishing the full
+            # target pose until the REAL robot pose (TF) settles in BOTH XYZ
+            # and orientation (rot gain is ~3-4x slower than trans) AND the
+            # hand finishes opening.
+            if self._validate_cartesian(self._start_target_pose):
+                self._publish_target_pose(self._start_target_pose)
+                self._last_pose = self._start_target_pose.copy()
+
+            now = time.monotonic()
+            if self._approach_settle_start == 0.0:
+                self._approach_settle_start = now
+
+            current = self._read_current_pose()
+            if current is not None:
+                actual_dist = float(np.linalg.norm(
+                    self._start_target_pose[:3] - current[:3]))
+                actual_rot_err = _quat_angle_rad(
+                    self._start_target_pose[3:7], current[3:7])
+            else:
+                actual_dist = float("inf")
+                actual_rot_err = float("inf")
+
+            pose_settled = (
+                actual_dist < APPROACH_DONE_M
+                and actual_rot_err < APPROACH_DONE_RAD
+            )
+            settle_elapsed = now - self._approach_settle_start
+            timed_out = settle_elapsed >= APPROACH_SETTLE_TIMEOUT_S
+            remaining_hand_s = self._hand_open_deadline - now
+
+            if (not pose_settled and not timed_out) or remaining_hand_s > 0.0:
+                if not pose_settled and not timed_out:
+                    self.get_logger().info(
+                        f"[RolloutGate] Settling at start pose "
+                        f"(pos={actual_dist * 1000:.0f} mm, "
+                        f"rot={math.degrees(actual_rot_err):.1f} deg)...",
+                        throttle_duration_sec=1.0)
+                    self._publish_rollout_status(
+                        "moving",
+                        f"settle:{actual_dist * 1000:.0f}mm/"
+                        f"{math.degrees(actual_rot_err):.1f}deg")
+                else:
+                    self.get_logger().info(
+                        f"[RolloutGate] Start pose reached; waiting "
+                        f"{remaining_hand_s:.1f}s for hand to finish opening...",
+                        throttle_duration_sec=1.0)
+                    self._publish_rollout_status(
+                        "moving", f"hand:{remaining_hand_s:.1f}s")
+                return
+
+            if timed_out and not pose_settled:
+                self.get_logger().warn(
+                    f"[RolloutGate] Settle timeout ({APPROACH_SETTLE_TIMEOUT_S:.0f}s) "
+                    f"with residual {actual_dist * 1000:.0f} mm, "
+                    f"{math.degrees(actual_rot_err):.1f} deg; continuing.")
+
+            # Target start position + orientation settled AND hand open duration elapsed!
+            self._approaching_start_pos = False
+            self._start_target_pose = None
+            self._hand_open_deadline = 0.0
+            self._approach_settle_start = 0.0
+            self._approaching = True
+            self._last_pose = current if current is not None else self._read_current_pose()
+            if self._rollout_auto_activate:
+                self.policy_active = True
+                self.get_logger().info(
+                    f"[RolloutGate] Reached start position {self._current_pos_name} "
+                    f"({actual_dist * 1000:.0f} mm, "
+                    f"{math.degrees(actual_rot_err):.1f} deg residual). Policy ACTIVE!")
+                self._publish_rollout_status("active", f"{self._current_pos_name}")
+            else:
+                self.policy_active = False
+                self.get_logger().info(
+                    f"[RolloutGate] Reached start position {self._current_pos_name} "
+                    f"({actual_dist * 1000:.0f} mm, "
+                    f"{math.degrees(actual_rot_err):.1f} deg residual). Ready (waiting for gate).")
+                self._publish_rollout_status("ready", f"{self._current_pos_name}")
             return
 
         if not self.policy_active:
             # Keep the cartesian controller's internal target pinned to the
             # live pose, so re-enabling it cannot snap the arm back to a stale
             # setpoint after a manual move.
-            current = self._read_current_pose()
+            current = self._read_current_pose(timeout_s=0.0)
             if current is not None:
                 self._publish_target_pose(current)
             return
+
+        # Secondary safety net (even if io_and_status_controller is absent):
+        # if the real arm diverges far from the last commanded pose (e.g. E-stop
+        # + manual move without status topic), abort immediately and hold live pose.
+        if not self._approaching and self._last_pose is not None:
+            live = self._read_current_pose(timeout_s=0.0)
+            if live is not None:
+                err_m = float(np.linalg.norm(self._last_pose[:3] - live[:3]))
+                err_rad = _quat_angle_rad(self._last_pose[3:7], live[3:7])
+                if err_m > TRACKING_ERROR_ABORT_M or err_rad > TRACKING_ERROR_ABORT_RAD:
+                    self._deactivate(
+                        f"Tracking divergence ({err_m * 1000:.0f} mm, "
+                        f"{math.degrees(err_rad):.1f} deg) - aborting & holding live pose.")
+                    return
 
         action = self.schedule.pop_next()
         if action is None:
@@ -559,6 +745,7 @@ class TesolloCartesianExecutor(Node):
             return
 
         self._steps_executed += 1
+        self._publish_buffer_status()
 
         pose_7d = action[:POSE_DIM].copy()
         hand_deg = action[POSE_DIM:ACTION_DIM].copy()
@@ -626,18 +813,22 @@ class TesolloCartesianExecutor(Node):
     def _approach_limit(self, pose_7d: np.ndarray) -> np.ndarray:
         """Slew-rate limit the target while still approaching the start pose.
 
-        Returns a pose at most APPROACH_SPEED_MPS * tick away from the last
-        one, so the controller is always given a setpoint it can reach within
-        a cycle. Clears itself once the gap is under APPROACH_DONE_M, after
-        which the normal MAX_POSITION_STEP clamp takes over.
+        Returns a pose at most APPROACH_SPEED_MPS * tick and
+        APPROACH_ROT_RAD_S * tick away from the last one, so the controller is
+        always given a setpoint it can reach within a cycle. Clears itself once
+        both translation and orientation gaps are under APPROACH_DONE_M /
+        APPROACH_DONE_RAD, after which the normal MAX_POSITION_STEP clamp takes
+        over.
         """
         gap = pose_7d[:3] - self._last_pose[:3]
         dist = float(np.linalg.norm(gap))
+        rot_err = _quat_angle_rad(pose_7d[3:7], self._last_pose[3:7])
 
-        if dist < APPROACH_DONE_M:
+        if dist < APPROACH_DONE_M and rot_err < APPROACH_DONE_RAD:
             self._approaching = False
             self.get_logger().info(
-                f"Approach complete ({dist * 1000:.0f} mm); "
+                f"Approach complete ({dist * 1000:.0f} mm, "
+                f"{math.degrees(rot_err):.1f} deg); "
                 f"handing over to the policy stream.")
             return pose_7d
 
@@ -662,7 +853,8 @@ class TesolloCartesianExecutor(Node):
                 quat = quat / n
 
         self.get_logger().info(
-            f"Approaching start pose: {dist * 1000:.0f} mm to go",
+            f"Approaching start pose: {dist * 1000:.0f} mm, "
+            f"{math.degrees(rot_err):.1f} deg to go",
             throttle_duration_sec=1.0)
         return np.concatenate([pos, quat])
 
@@ -749,11 +941,11 @@ class TesolloCartesianExecutor(Node):
             return False
         return 0.90 <= float(np.linalg.norm(pose_7d[3:7])) <= 1.10
 
-    def _read_current_pose(self) -> Optional[np.ndarray]:
+    def _read_current_pose(self, timeout_s: float = 0.1) -> Optional[np.ndarray]:
         try:
             t = self._tf_buffer.lookup_transform(
                 ROBOT_BASE_LINK, ROBOT_TIP_LINK, rclpy.time.Time(),
-                timeout=rclpy.duration.Duration(seconds=0.1))
+                timeout=rclpy.duration.Duration(seconds=timeout_s))
             return np.array([
                 t.transform.translation.x,
                 t.transform.translation.y,

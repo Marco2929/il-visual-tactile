@@ -137,13 +137,16 @@ def collect_state(cfg_path: Path) -> Dict[str, Any]:
                 })
             else:
                 ab = ev.get("modality_ablation_on_best", {})
+                gate_obj = ev.get("gate") or {}
                 evals_out.append({
                     "job_id": job["id"],
                     "best_epoch": ev.get("best_epoch"),
                     "best_ckpt": ev.get("best_ckpt"),
                     "best_val_action_mse": ev.get("best_val_action_mse"),
+                    "best_pos_mae_mm": ev.get("best_pos_mae_mm"),
                     "best_xy_search_epoch": ev.get("best_xy_search_epoch"),
                     "best_xy_search_mse": ev.get("best_xy_search_mse"),
+                    "gate_status": gate_obj.get("status"),
                     "shuffle_wrist_ratio": ab.get("shuffle_wrist", {}).get("ratio_vs_full"),
                     "shuffle_pc_ratio": ab.get("shuffle_pc", {}).get("ratio_vs_full"),
                     "shuffle_state_ratio": ab.get("shuffle_state", {}).get("ratio_vs_full"),
@@ -373,7 +376,9 @@ INDEX_HTML = """<!DOCTYPE html>
     <thead>
       <tr>
         <th>Job ID</th>
+        <th>Gate</th>
         <th>Best Checkpoint</th>
+        <th class="right">Pos MAE</th>
         <th class="right">Val Action MSE</th>
         <th class="right">Decision XY Search MSE</th>
         <th class="right">shuffle_wrist</th>
@@ -553,14 +558,22 @@ async function refresh() {
     const eb = document.getElementById('evals-tbody');
     const evals = data.evaluations || [];
     if (!evals.length) {
-      eb.innerHTML = `<tr><td colspan="8" style="color:var(--muted); text-align:center;">No completed policy evaluations yet.</td></tr>`;
+      eb.innerHTML = `<tr><td colspan="10" style="color:var(--muted); text-align:center;">No completed policy evaluations yet.</td></tr>`;
     } else {
+      const gatePill = g => {
+        if (!g) return `<span class="badge badge-muted">-</span>`;
+        const cls = g === 'PASS' ? 'badge-green' : g === 'WARN' ? 'badge-yellow' : 'badge-red';
+        return `<span class="badge ${cls}">${g}</span>`;
+      };
       eb.innerHTML = evals.map(ev => {
         const fmtR = v => (v !== null && v !== undefined && !isNaN(v)) ? `${v.toFixed(2)}x` : '-';
+        const posStr = (ev.best_pos_mae_mm !== null && ev.best_pos_mae_mm !== undefined) ? `${ev.best_pos_mae_mm.toFixed(1)} mm` : '-';
         return `
           <tr>
             <td class="mono" style="font-weight:600;">${ev.job_id}</td>
+            <td>${gatePill(ev.gate_status)}</td>
             <td class="mono">Ep ${ev.best_epoch} <span style="color:var(--muted);">(${ev.best_ckpt || ''})</span></td>
+            <td class="mono right">${posStr}</td>
             <td class="mono right" style="color:var(--green); font-weight:600;">${ev.best_val_action_mse ? ev.best_val_action_mse.toFixed(5) : '-'}</td>
             <td class="mono right" style="color:var(--accent);">${ev.best_xy_search_mse ? ev.best_xy_search_mse.toFixed(5) : '-'}</td>
             <td class="mono right">${fmtR(ev.shuffle_wrist_ratio)}</td>

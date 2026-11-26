@@ -16,6 +16,7 @@ interface Props {
   policyLogs: Array<{ id: number; t: number; line: string }>
   loggerLogs: Array<{ id: number; t: number; line: string }>
   onGoLive: () => void
+  onOpenEval?: (runDir: string) => void
   onToast: (msg: string, isErr?: boolean) => void
 }
 
@@ -36,6 +37,7 @@ export const DeployTab: React.FC<Props> = ({
   policyLogs,
   loggerLogs,
   onGoLive,
+  onOpenEval,
   onToast,
 }) => {
   const [busy, setBusy] = useState(false)
@@ -305,7 +307,7 @@ export const DeployTab: React.FC<Props> = ({
                 >
                   {runs.map((r) => (
                     <option key={r.run_dir} value={r.run_dir}>
-                      [{r.group}] {r.run_name} ({r.task_name})
+                      [{r.group}] {r.display_name || r.run_name}
                     </option>
                   ))}
                 </select>
@@ -325,6 +327,91 @@ export const DeployTab: React.FC<Props> = ({
                   ))}
                 </select>
               </div>
+
+              {/* Pre-Rollout Offline Eval Gate Badge */}
+              {selectedRun && form.mode !== 'mock' && (
+                <div
+                  className={`rounded-xl border p-3 space-y-1.5 ${
+                    selectedRun.eval?.gate?.status === 'PASS'
+                      ? 'bg-emerald-950/30 border-emerald-600/50'
+                      : selectedRun.eval?.gate?.status === 'WARN'
+                      ? 'bg-amber-950/30 border-amber-500/60'
+                      : selectedRun.eval?.gate?.status === 'FAIL'
+                      ? 'bg-red-950/35 border-red-500/70'
+                      : 'bg-[#0b1120] border-slate-800'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] font-bold text-slate-300">Offline Pre-Rollout Gate</span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold border ${
+                          selectedRun.eval?.gate?.status === 'PASS'
+                            ? 'bg-emerald-950/80 border-emerald-500/70 text-emerald-300'
+                            : selectedRun.eval?.gate?.status === 'WARN'
+                            ? 'bg-amber-950/80 border-amber-500/70 text-amber-300'
+                            : selectedRun.eval?.gate?.status === 'FAIL'
+                            ? 'bg-red-950/80 border-red-500/70 text-red-300'
+                            : 'bg-slate-800 border-slate-700 text-slate-400'
+                        }`}
+                      >
+                        {selectedRun.eval?.gate?.status ?? 'NO EVAL'}
+                      </span>
+                    </div>
+                    {onOpenEval && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenEval(selectedRun.run_dir)}
+                        className="text-[11px] font-bold text-sky-400 hover:text-sky-300 cursor-pointer"
+                      >
+                        Details & Plots →
+                      </button>
+                    )}
+                  </div>
+                  {selectedRun.eval?.gate ? (
+                    <>
+                      <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] text-slate-300 tabular-mono">
+                        <span>
+                          Pos:{' '}
+                          {selectedRun.eval.best_pos_mae_mm !== null && selectedRun.eval.best_pos_mae_mm !== undefined
+                            ? `${selectedRun.eval.best_pos_mae_mm.toFixed(1)}mm`
+                            : '–'}
+                        </span>
+                        <span>
+                          Z_err:{' '}
+                          {selectedRun.eval.dryrun_closed?.z_min_err_p50_mm !== null &&
+                          selectedRun.eval.dryrun_closed?.z_min_err_p50_mm !== undefined
+                            ? `${selectedRun.eval.dryrun_closed.z_min_err_p50_mm > 0 ? '+' : ''}${selectedRun.eval.dryrun_closed.z_min_err_p50_mm.toFixed(1)}mm`
+                            : '–'}
+                        </span>
+                        <span>
+                          Pullback:{' '}
+                          {selectedRun.eval.dryrun_closed?.seam_pullback_p50_mm !== null &&
+                          selectedRun.eval.dryrun_closed?.seam_pullback_p50_mm !== undefined
+                            ? `${selectedRun.eval.dryrun_closed.seam_pullback_p50_mm.toFixed(1)}mm`
+                            : '–'}
+                        </span>
+                        <span>
+                          Lat:{' '}
+                          {selectedRun.eval.latency?.infer_p50_ms !== null &&
+                          selectedRun.eval.latency?.infer_p50_ms !== undefined
+                            ? `${selectedRun.eval.latency.infer_p50_ms.toFixed(0)}ms`
+                            : '–'}
+                        </span>
+                      </div>
+                      {selectedRun.eval.gate.reasons?.length > 0 && (
+                        <div className="text-[11px] text-amber-200/90 truncate" title={selectedRun.eval.gate.reasons.join(' | ')}>
+                          ⚠ {selectedRun.eval.gate.reasons[0]}
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <div className="text-[11px] text-slate-400">
+                      No offline evaluation yet for this model — click "Details & Plots →" to run `eval_run.py`.
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </div>
         </div>

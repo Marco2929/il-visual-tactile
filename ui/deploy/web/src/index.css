@@ -45,6 +45,7 @@ html[data-theme="light"] header nav.bg-\[\#131c31\] {
 
 html[data-theme="light"] .bg-\[\#0b1120\],
 html[data-theme="light"] .bg-\[\#0b1120\]\/70,
+html[data-theme="light"] .bg-\[\#0b1120\]\/75,
 html[data-theme="light"] .bg-\[\#0b1120\]\/80,
 html[data-theme="light"] .bg-\[\#0b1120\]\/90,
 html[data-theme="light"] .bg-\[\#090e1a\],
@@ -189,7 +190,9 @@ html[data-theme="light"] [class*="bg-gradient-to-br"].from-slate-700 .text-purpl
 
 /* Crisp light accents for colored badges & telemetry pills */
 html[data-theme="light"] .bg-emerald-950,
+html[data-theme="light"] .bg-emerald-950\/30,
 html[data-theme="light"] .bg-emerald-950\/60,
+html[data-theme="light"] .bg-emerald-950\/70,
 html[data-theme="light"] .bg-emerald-950\/80 {
   background-color: #ecfdf5;
   border-color: #6ee7b7;
@@ -222,11 +225,15 @@ html[data-theme="light"] .text-indigo-300 {
 }
 
 html[data-theme="light"] .bg-amber-950,
+html[data-theme="light"] .bg-amber-950\/30,
+html[data-theme="light"] .bg-amber-950\/60,
+html[data-theme="light"] .bg-amber-950\/70,
 html[data-theme="light"] .bg-amber-950\/80 {
   background-color: #fffbeb;
   border-color: #fcd34d;
 }
 html[data-theme="light"] .text-amber-200,
+html[data-theme="light"] .text-amber-200\/90,
 html[data-theme="light"] .text-amber-300,
 html[data-theme="light"] .text-amber-400 {
   color: #b45309;
@@ -270,10 +277,15 @@ html[data-theme="light"] .text-blue-400 {
 }
 
 html[data-theme="light"] .bg-red-950,
-html[data-theme="light"] .bg-red-950\/60 {
+html[data-theme="light"] .bg-red-950\/35,
+html[data-theme="light"] .bg-red-950\/50,
+html[data-theme="light"] .bg-red-950\/60,
+html[data-theme="light"] .bg-red-950\/70,
+html[data-theme="light"] .bg-red-950\/80 {
   background-color: #fef2f2;
   border-color: #fca5a5;
 }
+html[data-theme="light"] .text-red-200,
 html[data-theme="light"] .text-red-300,
 html[data-theme="light"] .text-red-400 {
   color: #b91c1c;

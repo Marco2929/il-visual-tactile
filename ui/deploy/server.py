@@ -140,6 +140,122 @@ def _extract_ckpt_meta(stem: str) -> Dict[str, Any]:
     }
 
 
+_RUN_ID_RE = re.compile(r"(?:^|[-_])(\d{4})(?:_|$)")
+
+
+def _build_run_identity(
+    run_host: pathlib.Path,
+    cfg_doc: Dict[str, Any],
+    eval_doc: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Automatically derive crisp, collision-free display names & tags from config + eval metadata."""
+    name = run_host.name
+    pol = (cfg_doc.get("policy") or {}) if isinstance(cfg_doc, dict) else {}
+    task = (cfg_doc.get("task") or {}) if isinstance(cfg_doc, dict) else {}
+    ds = (task.get("dataset") or {}) if isinstance(task, dict) else {}
+    zarr_p = str((eval_doc or {}).get("zarr_path") or ds.get("zarr_path") or "")
+    zname = pathlib.Path(zarr_p).stem if zarr_p else ""
+    zl = zname.lower()
+    nl = name.lower()
+
+    target = str(ds.get("_target_") or "")
+    action_shape = ((task.get("shape_meta") or {}).get("action") or {}).get("shape") or [15]
+    is_rel = bool(
+        (eval_doc or {}).get("is_relative")
+        if (eval_doc and eval_doc.get("is_relative") is not None)
+        else (("relative" in target.lower()) or (int(action_shape[0]) == 17) or ("_rel_" in nl) or ("relative" in str(task.get("name") or "").lower()))
+    )
+
+    # Action target type (eval_summary takes priority, otherwise inferred from zarr/folder)
+    raw_at = (eval_doc or {}).get("action_type")
+    if raw_at:
+        action_type = str(raw_at)
+    elif "inv_ctrl" in zl or "inv_ctrl" in nl:
+        action_type = "inverse_controller"
+    elif "recorded" in zl or "recorded" in nl:
+        action_type = "recorded"
+    else:
+        action_type = "next_state"
+
+    act_label = (
+        "inv_ctrl" if action_type == "inverse_controller"
+        else "recorded" if action_type in ("recorded", "recorded_action")
+        else "state+1" if action_type == "next_state"
+        else action_type
+    )
+    act_short = (
+        "inv" if action_type == "inverse_controller"
+        else "rec" if action_type in ("recorded", "recorded_action")
+        else "s+1" if action_type == "next_state"
+        else action_type[:6]
+    )
+
+    # Modalities from config
+    rgb_keys = pol.get("rgb_keys") or []
+    use_wrist = bool(ds.get("use_wrist_rgb", False)) or ("wrist_rgb" in rgb_keys) or bool(pol.get("wrist_conditioned", False))
+    use_front = bool(ds.get("use_front_rgb", False)) or ("front_rgb" in rgb_keys)
+    use_pc = bool(pol.get("pc_conditioned", True))
+    h_mode = str(ds.get("height_mode") or "").lower()
+    mods: List[str] = []
+    if use_wrist:
+        mods.append("Wrist")
+    if use_front:
+        mods.append("Front")
+    if use_pc:
+        mods.append("PC")
+    if h_mode == "delta":
+        mods.append("ΔZ")
+    elif h_mode in ("abs", "absolute"):
+        mods.append("AbsZ")
+    mod_str = "+".join(mods) if mods else "State"
+
+    # Architecture modifiers (only when non-default)
+    to_val = int(cfg_doc.get("n_obs_steps") or ds.get("n_obs_steps") or 2)
+    state_hist = bool(pol.get("state_history", False))
+    extras: List[str] = []
+    if to_val != 2:
+        extras.append(f"To{to_val}")
+    if state_hist:
+        extras.append("Hist")
+
+    # Dataset tag (only surfaced in display name when not the standard box dataset)
+    if "tesollo" in zl:
+        dataset_tag = "tesollo"
+        extras.append("tesollo")
+    elif "dagger" in zl:
+        dataset_tag = "dagger"
+        extras.append("dagger")
+    elif "box" in zl:
+        dataset_tag = "box"
+    else:
+        dataset_tag = zname or ""
+
+    m_id = _RUN_ID_RE.search(name)
+    rid = f"#{m_id.group(1)}" if m_id else name[:16]
+    frame_str = "REL" if is_rel else "ABS"
+
+    display_name = f"{rid} · {frame_str} {mod_str} · {act_label}"
+    if extras:
+        display_name += " · " + " · ".join(extras)
+
+    # Compact label for scatter plots (collision-free)
+    short_parts = [rid, frame_str, act_short]
+    if dataset_tag in ("tesollo", "dagger"):
+        short_parts.append(dataset_tag[:3])
+    elif to_val != 2:
+        short_parts.append(f"To{to_val}")
+    short_label = " ".join(short_parts)
+
+    return {
+        "display_name": display_name,
+        "short_label": short_label,
+        "is_rel": is_rel,
+        "action_type": action_type,
+        "modalities": mod_str,
+        "dataset_tag": dataset_tag,
+    }
+
+
 def scan_models_catalog() -> Dict[str, Any]:
     """Load curated YAML presets + auto-discover all policy runs & progress heads."""
     curated: List[Dict[str, Any]] = []
@@ -169,20 +285,37 @@ def scan_models_catalog() -> Dict[str, Any]:
         except Exception as e:
             print(f"[Workbench] WARN: Could not parse {CHECKPOINTS_YAML}: {e}", flush=True)
 
-    # Auto-discover all runs having .hydra/config.yaml & checkpoints/*.ckpt
+    # Auto-discover all runs having checkpoints/*.ckpt (baselines, ablation, and top-level runs)
     discovered_runs: List[Dict[str, Any]] = []
-    for sub in ("baselines", "ablation"):
-        root = MODELS_ROOT / sub
+    seen_run_dirs: set = set()
+    scan_roots: List[Tuple[str, pathlib.Path, bool]] = [
+        ("baselines", MODELS_ROOT / "baselines", True),
+        ("ablation", MODELS_ROOT / "ablation", True),
+        ("models", MODELS_ROOT, False),
+    ]
+    for group_name, root, recursive in scan_roots:
         if not root.is_dir():
             continue
-        for ckpt_dir in sorted(root.rglob("checkpoints")):
+        if recursive:
+            ckpt_dirs = sorted(root.rglob("checkpoints"))
+        else:
+            ckpt_dirs = sorted(
+                d / "checkpoints"
+                for d in root.iterdir()
+                if d.is_dir() and d.name not in ("baselines", "ablation", "progress_heads") and (d / "checkpoints").is_dir()
+            )
+        for ckpt_dir in ckpt_dirs:
             if not ckpt_dir.is_dir():
                 continue
-            run_host = ckpt_dir.parent
+            run_host = ckpt_dir.parent.resolve()
+            if str(run_host) in seen_run_dirs:
+                continue
+            seen_run_dirs.add(str(run_host))
             ckpts_raw = [p.stem for p in sorted(ckpt_dir.glob("*.ckpt"))]
             if not ckpts_raw:
                 continue
             task_name = "?"
+            cfg_doc: Dict[str, Any] = {}
             cfg_p = run_host / ".hydra" / "config.yaml"
             if cfg_p.is_file():
                 try:
@@ -191,25 +324,46 @@ def scan_models_catalog() -> Dict[str, Any]:
                     task_name = str(task_cfg.get("name") or task_cfg.get("task_name") or "?")
                 except Exception:
                     pass
-            is_rel = ("relative" in task_name.lower()) or ("_rel_" in run_host.name.lower())
+            eval_doc: Optional[Dict[str, Any]] = None
             eval_info: Dict[str, Any] = {}
             eval_p = run_host / "eval_summary.json"
             if eval_p.is_file():
                 try:
                     ed = json.loads(eval_p.read_text())
+                    eval_doc = ed
+                    dry = ed.get("dryrun") or {}
                     eval_info = {
                         "best_ckpt": ed.get("best_ckpt"),
+                        "best_epoch": ed.get("best_epoch"),
                         "best_val_action_mse": ed.get("best_val_action_mse"),
+                        "best_pos_mae_mm": ed.get("best_pos_mae_mm"),
+                        "best_z_mae_mm": ed.get("best_z_mae_mm"),
+                        "best_hand_mae_deg": ed.get("best_hand_mae_deg"),
+                        "action_type": ed.get("action_type"),
+                        "is_relative": ed.get("is_relative"),
+                        "gate": ed.get("gate"),
+                        "dryrun_closed": dry.get("closed_loop"),
+                        "dryrun_open": dry.get("open_loop"),
+                        "latency": ed.get("latency"),
+                        "has_traces": (run_host / "eval_traces.json").is_file(),
+                        "evaluated_at": ed.get("evaluated_at") or ed.get("timestamp"),
                     }
                 except Exception:
                     pass
+            ident = _build_run_identity(run_host, cfg_doc, eval_doc)
+            is_rel = ident["is_rel"]
             ckpt_items = sorted(
                 [_extract_ckpt_meta(s) for s in ckpts_raw],
                 key=lambda x: (x["metric"] if x["metric"] is not None else 9999.0, -(x["epoch"] or -1), x["stem"]),
             )
             discovered_runs.append({
-                "group": sub,
+                "group": group_name,
                 "run_name": run_host.name,
+                "display_name": ident["display_name"],
+                "short_label": ident["short_label"],
+                "action_type": ident["action_type"],
+                "modalities": ident["modalities"],
+                "dataset_tag": ident["dataset_tag"],
                 "run_dir": to_container_path(str(run_host)),
                 "task_name": task_name,
                 "suggested_mode": "deploy_relative" if is_rel else "deploy",
@@ -958,6 +1112,205 @@ def scan_behavior_graphs_status(check_viewer_health: bool = False) -> Dict[str, 
     }
 
 
+def _aggregate_rollout_list(items: List[Dict[str, Any]]) -> Dict[str, Any]:
+    n_total = len(items)
+    n_success = 0
+    n_partial = 0
+    n_fail = 0
+    n_void = 0
+    n_unlabelled = 0
+    failure_modes: Dict[str, int] = {}
+    beh_vals: Dict[str, List[float]] = {k: [] for k in ar.BEHAVIOR_KEYS}
+    groups = sorted({x["group"] for x in items})
+
+    for x in items:
+        v = str(x.get("verdict") or "").lower()
+        suc = x.get("success")
+        if suc is True or v in ("success", "pass"):
+            n_success += 1
+        elif v == "partial":
+            n_partial += 1
+        elif v == "fail" or suc is False:
+            n_fail += 1
+        elif v == "void":
+            n_void += 1
+        else:
+            n_unlabelled += 1
+        fm = x.get("failure_mode")
+        if fm and fm not in ("none", ""):
+            failure_modes[fm] = failure_modes.get(fm, 0) + 1
+        beh = x.get("behavior") or {}
+        for bk in ar.BEHAVIOR_KEYS:
+            val = beh.get(bk)
+            if isinstance(val, (int, float)):
+                beh_vals[bk].append(float(val))
+
+    n_judged = n_success + n_partial + n_fail
+    success_rate = round(n_success / n_judged, 4) if n_judged > 0 else None
+    behavior_means = {
+        bk: (round(sum(vs) / len(vs), 2) if vs else None)
+        for bk, vs in beh_vals.items()
+    }
+    return {
+        "n_rollouts": n_total,
+        "n_judged": n_judged,
+        "n_success": n_success,
+        "n_partial": n_partial,
+        "n_fail": n_fail,
+        "n_void": n_void,
+        "n_unlabelled": n_unlabelled,
+        "success_rate": success_rate,
+        "failure_modes": failure_modes,
+        "behavior_means": behavior_means,
+        "groups": groups,
+        "rollouts": sorted(items, key=lambda r: (r.get("timestamp") or "", r["group"], r["rollout_id"]), reverse=True)[:40],
+    }
+
+
+def scan_rollouts_by_model() -> Tuple[Dict[str, List[Dict[str, Any]]], Dict[str, List[Dict[str, Any]]], List[Dict[str, Any]]]:
+    """Scan all real hardware rollouts and index them by exact run_dir AND run basename."""
+    by_run_dir: Dict[str, List[Dict[str, Any]]] = {}
+    by_run_name: Dict[str, List[Dict[str, Any]]] = {}
+    all_records: List[Dict[str, Any]] = []
+    if not ROLLOUTS_RUNS_ROOT.is_dir():
+        return by_run_dir, by_run_name, all_records
+
+    for g_dir in sorted(ROLLOUTS_RUNS_ROOT.iterdir()):
+        if not g_dir.is_dir():
+            continue
+        for r_dir in sorted(g_dir.iterdir()):
+            if not (r_dir.is_dir() and r_dir.name.startswith("rollout_")):
+                continue
+            meta_p = r_dir / "meta.json"
+            out_p = r_dir / "outcome.json"
+            meta: Dict[str, Any] = {}
+            outcome: Dict[str, Any] = {}
+            if meta_p.is_file():
+                try:
+                    meta = json.loads(meta_p.read_text())
+                except Exception:
+                    pass
+            if out_p.is_file():
+                try:
+                    outcome = json.loads(out_p.read_text())
+                except Exception:
+                    pass
+            run_dir_raw = str(meta.get("run_dir") or "").strip()
+            run_dir_c = to_container_path(run_dir_raw) if run_dir_raw else ""
+            run_name = pathlib.Path(run_dir_c).name if run_dir_c else ""
+            ckpt_raw = str(meta.get("checkpoint") or outcome.get("checkpoint") or "").strip()
+            ckpt_stem = ckpt_raw[:-5] if ckpt_raw.endswith(".ckpt") else ckpt_raw
+            ep_match = _EPOCH_RE.search(ckpt_stem)
+            rec = {
+                "group": g_dir.name,
+                "rollout_id": r_dir.name,
+                "run_dir": run_dir_c,
+                "run_name": run_name,
+                "ckpt_stem": ckpt_stem,
+                "epoch": int(ep_match.group(1)) if ep_match else None,
+                "verdict": outcome.get("verdict") or "unlabelled",
+                "success": outcome.get("success"),
+                "failure_mode": outcome.get("failure_mode"),
+                "behavior": outcome.get("behavior") or {},
+                "comment": outcome.get("comment") or meta.get("notes") or "",
+                "duration_s": outcome.get("duration_s") or meta.get("duration_s"),
+                "timestamp": outcome.get("started_wall") or meta.get("started_wall") or "",
+            }
+            all_records.append(rec)
+            if run_dir_c:
+                by_run_dir.setdefault(run_dir_c, []).append(rec)
+            if run_name:
+                by_run_name.setdefault(run_name, []).append(rec)
+
+    return by_run_dir, by_run_name, all_records
+
+
+def scan_eval_overview() -> Dict[str, Any]:
+    """Aggregate offline eval_summary.json + real hardware rollout outcomes across all runs."""
+    catalog = scan_models_catalog()
+    by_run_dir, by_run_name, _ = scan_rollouts_by_model()
+
+    runs_out: List[Dict[str, Any]] = []
+    for r in catalog["runs"]:
+        run_host = to_host_path(r["run_dir"])
+        eval_p = run_host / "eval_summary.json"
+        eval_summary: Optional[Dict[str, Any]] = None
+        if eval_p.is_file():
+            try:
+                eval_summary = json.loads(eval_p.read_text())
+            except Exception:
+                eval_summary = None
+
+        seen_rl_keys: set = set()
+        matched_rollouts: List[Dict[str, Any]] = []
+        for rec in (by_run_dir.get(r["run_dir"]) or []) + (by_run_name.get(r["run_name"]) or []):
+            rk = (rec["group"], rec["rollout_id"])
+            if rk not in seen_rl_keys:
+                seen_rl_keys.add(rk)
+                matched_rollouts.append(rec)
+        real_summary = _aggregate_rollout_list(matched_rollouts) if matched_rollouts else None
+
+        # Per-checkpoint breakdown so epoch-sweep plots can pin real rollout markers on exact epochs
+        by_ckpt: Dict[str, Dict[str, Any]] = {}
+        if matched_rollouts:
+            grouped: Dict[str, List[Dict[str, Any]]] = {}
+            for rec in matched_rollouts:
+                ck_key = rec["ckpt_stem"] or "unknown"
+                # Match suffix against discovered checkpoints if legacy prefix was added
+                for ck in r["checkpoints"]:
+                    if ck_key == ck["stem"] or ck_key.endswith(ck["stem"]):
+                        ck_key = ck["stem"]
+                        break
+                grouped.setdefault(ck_key, []).append(rec)
+            for ck_key, ck_items in grouped.items():
+                ep_m = _EPOCH_RE.search(ck_key)
+                agg = _aggregate_rollout_list(ck_items)
+                agg["epoch"] = int(ep_m.group(1)) if ep_m else (ck_items[0].get("epoch") if ck_items else None)
+                by_ckpt[ck_key] = agg
+
+        if real_summary is not None:
+            real_summary["by_ckpt"] = by_ckpt
+
+        runs_out.append({
+            **r,
+            "has_eval": eval_summary is not None,
+            "has_traces": (run_host / "eval_traces.json").is_file(),
+            "has_report": (run_host / "eval_report.md").is_file(),
+            "eval_summary": eval_summary,
+            "real_rollouts": real_summary,
+        })
+
+    # Sort: evaluated first (most recent eval timestamp), then runs with real rollouts, then name
+    def _sort_key(item: Dict[str, Any]):
+        has_ev = 0 if item["has_eval"] else 1
+        has_rl = 0 if item["real_rollouts"] else 1
+        ts = (item.get("eval_summary") or {}).get("evaluated_at") or (item.get("eval_summary") or {}).get("timestamp") or ""
+        return (has_ev, has_rl, "" if not ts else "0", item["run_name"])
+
+    runs_out.sort(key=_sort_key)
+    return {
+        "runs": runs_out,
+        "n_total": len(runs_out),
+        "n_evaluated": sum(1 for x in runs_out if x["has_eval"]),
+        "n_with_real_rollouts": sum(1 for x in runs_out if x["real_rollouts"]),
+    }
+
+
+def read_eval_artifact(run_dir: str, filename: str) -> Tuple[int, Dict[str, Any]]:
+    run_host = to_host_path(run_dir)
+    if not is_safe_model_path(run_host):
+        return 403, {"ok": False, "error": "Invalid model run_dir"}
+    p = run_host / filename
+    if not p.is_file():
+        return 404, {"ok": False, "error": f"{filename} not found for {run_host.name}"}
+    try:
+        if filename.endswith(".json"):
+            return 200, {"ok": True, "data": json.loads(p.read_text(encoding="utf-8"))}
+        return 200, {"ok": True, "text": p.read_text(encoding="utf-8")}
+    except Exception as exc:
+        return 500, {"ok": False, "error": f"Failed to read {filename}: {exc}"}
+
+
 class WorkbenchApp:
     def __init__(self, bridge_port: int = 8791):
         self.session_token = secrets.token_urlsafe(24)
@@ -971,6 +1324,7 @@ class WorkbenchApp:
             "dagger": ManagedDockerProcess("dagger"),
             "bg_build": ManagedDockerProcess("bg_build"),
             "bg_viewer": ManagedDockerProcess("bg_viewer"),
+            "eval": ManagedDockerProcess("eval"),
         }
         self._gate_lock = threading.Lock()
         self.last_stop_ms: Optional[float] = None
@@ -1389,6 +1743,49 @@ class WorkbenchApp:
         ok, res = self.bridge.post_json("/dagger/cmd", {"cmd": cmd})
         return {"ok": ok, **res}
 
+    def start_eval(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        run_dir = to_container_path(str(body.get("run_dir") or "").strip())
+        if not run_dir:
+            return {"ok": False, "error": "run_dir is required"}
+        run_host = to_host_path(run_dir)
+        if not is_safe_model_path(run_host) or not (run_host / "checkpoints").is_dir():
+            return {"ok": False, "error": f"Invalid run_dir or missing checkpoints/: {run_host}"}
+        if self.procs["eval"].is_running():
+            return {"ok": False, "error": "An offline evaluation is already running — stop it first or wait for completion."}
+
+        n_batches = max(4, min(200, int(body.get("n_batches", 24))))
+        ablate_batches = max(4, min(100, int(body.get("ablate_batches", 16))))
+        dryrun_episodes = max(0, min(10, int(body.get("dryrun_episodes", 3))))
+        ckpt = str(body.get("ckpt") or "").strip()
+        skip_sweep = bool(body.get("skip_sweep", False))
+        skip_dryrun = bool(body.get("skip_dryrun", False))
+
+        args = [
+            "/ros2_ws/venv/bin/python",
+            "-u",
+            "/ros2_ws/third_party/ManiFlow_Policy/ManiFlow/scripts/eval_run.py",
+            "--run-dir", sh_q(run_dir),
+            "--n-batches", str(n_batches),
+            "--ablate-batches", str(ablate_batches),
+            "--dryrun-episodes", str(dryrun_episodes),
+        ]
+        if ckpt:
+            args += ["--ckpt", sh_q(ckpt)]
+        if skip_sweep:
+            args.append("--skip-sweep")
+        if skip_dryrun:
+            args.append("--skip-dryrun")
+
+        cmd = (
+            "export PYTHONPATH=/ros2_ws/third_party/ManiFlow_Policy/ManiFlow:${PYTHONPATH:-} && "
+            "exec " + " ".join(args)
+        )
+        st = self.procs["eval"].start(
+            cmd,
+            {"run_dir": run_dir, "run_name": run_host.name, "ckpt": ckpt or "auto", "n_batches": n_batches},
+        )
+        return {"ok": True, "process": st}
+
 
 def sh_q(val: str) -> str:
     return "'" + str(val).replace("'", "'\"'\"'") + "'"
@@ -1583,6 +1980,29 @@ def make_handler(app: WorkbenchApp):
                 self._send_json(200, app.procs[slot].logs_since(since))
                 return
 
+            if path == "/api/eval/overview":
+                ov = scan_eval_overview()
+                self._send_json(200, {
+                    "ok": True,
+                    **ov,
+                    "eval_process": app.procs["eval"].status(),
+                })
+                return
+
+            if path == "/api/eval/traces":
+                qs = urllib.parse.parse_qs(query)
+                rd = (qs.get("run_dir") or [""])[0]
+                code, payload = read_eval_artifact(rd, "eval_traces.json")
+                self._send_json(code, payload)
+                return
+
+            if path == "/api/eval/report":
+                qs = urllib.parse.parse_qs(query)
+                rd = (qs.get("run_dir") or [""])[0]
+                code, payload = read_eval_artifact(rd, "eval_report.md")
+                self._send_json(code, payload)
+                return
+
             if path == "/api/behavior_graphs/status":
                 viewer_st = app.procs["bg_viewer"].status()
                 self._send_json(200, {
@@ -1761,6 +2181,16 @@ def make_handler(app: WorkbenchApp):
             if path == "/api/dagger/cmd":
                 res = app.send_dagger_cmd(body)
                 self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if path == "/api/eval/run":
+                res = app.start_eval(body)
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if path == "/api/eval/stop":
+                st = app.procs["eval"].stop()
+                self._send_json(200, {"ok": True, "process": st})
                 return
 
             if path == "/api/behavior_graphs/build":

@@ -87,7 +87,8 @@ jobs:
   dataset: foil_lifting_box_inv_ctrl.zarr
   extra_args: ''
   seed: 0
-  status: running
+  status: completed
   worker: local_pc
-  started_at: '2026-11-25 20:43:35'
-  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261125_204335_0031_abs_wrist_pc_inv_ctrl_local_pc.log
+  started_at: '2026-11-26 12:50:57'
+  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261126_125057_0031_abs_wrist_pc_inv_ctrl_local_pc.log
+  finished_at: '2026-11-26 14:55:57'

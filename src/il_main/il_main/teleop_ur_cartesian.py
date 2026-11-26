@@ -20,28 +20,40 @@ Usage:
     ros2 run il_main teleop_ur_cartesian
 """
 
+import math
 import os
 import numpy as np
 import rclpy
 from geometry_msgs.msg import PointStamped, PoseStamped
 from rclpy.duration import Duration
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
 from scipy.spatial.transform import Rotation as R
 from std_msgs.msg import Bool
 from tf2_ros import TransformException
 from tf2_ros.buffer import Buffer
 from tf2_ros.transform_listener import TransformListener
+try:
+    from ur_dashboard_msgs.msg import SafetyMode
+except ImportError:
+    SafetyMode = None
 
 TARGET_TOPIC = os.environ.get("TARGET_TOPIC", "/target_frame")
 ARM_ACTION_TOPIC = os.environ.get("ARM_ACTION_TOPIC", "/teleop/target_pose")
 ROBOT_BASE_FRAME = os.environ.get("ROBOT_BASE_LINK", "base_link")
 ROBOT_TIP_FRAME = os.environ.get("ROBOT_TIP_FRAME", "tool0")
+ROBOT_PROGRAM_RUNNING_TOPIC = "/io_and_status_controller/robot_program_running"
+ROBOT_SAFETY_MODE_TOPIC = "/io_and_status_controller/safety_mode"
+SAFE_SAFETY_MODES = (1, 2)  # NORMAL, REDUCED
 
 CONTROL_HZ = 100.0
 # Per-tick Vive glitch guard at 100 Hz (0.05 m/tick = 5 m/s; human teleop is <1 m/s).
 MAX_TRACKER_JUMP_M = 0.08
 MAX_STEP_M = 0.05
+# Secondary safety net: auto-disable teleop if live arm diverges far from target
+TRACKING_ERROR_ABORT_M = 0.25
+TRACKING_ERROR_ABORT_RAD = math.radians(45.0)
 
 # Same workspace envelope as control_ur_tesollo_cartesian.py
 WORKSPACE_MARGIN_M = 0.25
@@ -83,6 +95,8 @@ class ViveCartesianTeleopNode(Node):
 
         # --- State ---
         self.robot_enabled = False
+        self.robot_program_running = True
+        self.safety_ok = True
         self.T_tracker_ref = None
         self.T_robot_ref = None
         self.last_valid_pos = None
@@ -107,8 +121,21 @@ class ViveCartesianTeleopNode(Node):
         self.pub_dbg_ref = self.create_publisher(PoseStamped, "/debug/robot_ref", 10)
         self.pub_dbg_noise = self.create_publisher(PointStamped, "/debug/noise_magnitude", 10)
 
-        # --- Enable gate ---
+        # --- Enable gate & UR safety interlock ---
         self.sub_enable = self.create_subscription(Bool, "/teleop_enable", self.enable_cb, 10)
+        latched_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        self.sub_program_running = self.create_subscription(
+            Bool, ROBOT_PROGRAM_RUNNING_TOPIC, self._program_running_cb, latched_qos
+        )
+        if SafetyMode is not None:
+            self.sub_safety_mode = self.create_subscription(
+                SafetyMode, ROBOT_SAFETY_MODE_TOPIC, self._safety_mode_cb, latched_qos
+            )
 
         self.timer = self.create_timer(1.0 / CONTROL_HZ, self.control_loop)
 
@@ -146,8 +173,48 @@ class ViveCartesianTeleopNode(Node):
         except TransformException:
             return None, None, None
 
+    def _is_robot_runnable(self) -> bool:
+        return self.robot_program_running and self.safety_ok
+
+    def _program_running_cb(self, msg: Bool):
+        was_running = self.robot_program_running
+        self.robot_program_running = bool(msg.data)
+        if not self.robot_program_running:
+            if self.robot_enabled:
+                self.robot_enabled = False
+                self.pin_current_pose()
+                self.get_logger().warn(
+                    "[STOP] UR External Control stopped (E-stop / pause) - teleop disabled."
+                )
+            elif was_running:
+                self.pin_current_pose()
+        elif not was_running:
+            self.get_logger().info(
+                "[INFO] UR External Control resumed (teleop stays disabled until re-enabled)."
+            )
+
+    def _safety_mode_cb(self, msg):
+        was_ok = self.safety_ok
+        self.safety_ok = int(msg.mode) in SAFE_SAFETY_MODES
+        if not self.safety_ok:
+            if self.robot_enabled:
+                self.robot_enabled = False
+                self.pin_current_pose()
+                self.get_logger().warn(
+                    f"[STOP] UR safety stop (mode={msg.mode}) - teleop disabled."
+                )
+            elif was_ok:
+                self.pin_current_pose()
+        elif not was_ok:
+            self.get_logger().info(f"[INFO] UR safety mode restored (mode={msg.mode}).")
+
     def enable_cb(self, msg: Bool):
         if msg.data and not self.robot_enabled:
+            if not self._is_robot_runnable():
+                self.get_logger().warn(
+                    "[WARNING] Ignoring /teleop_enable=True: UR program stopped or safety stop active."
+                )
+                return
             T_t, pos_t, rot_t = self.get_matrix(self.target_frame, self.source_frame)
             T_r, pos_r, rot_r = self.get_matrix(self.robot_base_frame, self.robot_tip_frame)
             if T_t is not None and T_r is not None:
@@ -202,9 +269,33 @@ class ViveCartesianTeleopNode(Node):
         return clamped
 
     def control_loop(self):
+        if not self._is_robot_runnable():
+            if self.robot_enabled:
+                self.robot_enabled = False
+                self.get_logger().warn("[STOP] UR not runnable - teleop disabled.")
+            self.pin_current_pose()
+            return
+
         if not self.robot_enabled:
             self.pin_current_pose()
             return
+
+        # Secondary safety net: auto-disable if live arm diverges far from target
+        if self.last_cmd_pos is not None and self.last_cmd_quat is not None:
+            T_live, pos_live, rot_live = self.get_matrix(self.robot_base_frame, self.robot_tip_frame)
+            if T_live is not None:
+                err_m = float(np.linalg.norm(self.last_cmd_pos - pos_live))
+                q_live = rot_live.as_quat()
+                dot = min(1.0, max(0.0, abs(float(np.dot(self.last_cmd_quat, q_live)))))
+                err_rad = 2.0 * math.acos(dot)
+                if err_m > TRACKING_ERROR_ABORT_M or err_rad > TRACKING_ERROR_ABORT_RAD:
+                    self.robot_enabled = False
+                    self.pin_current_pose()
+                    self.get_logger().warn(
+                        f"[STOP] Tracking divergence ({err_m * 1000:.0f} mm, "
+                        f"{math.degrees(err_rad):.1f} deg) - teleop disabled & holding live pose."
+                    )
+                    return
 
         T_tracker_curr, curr_pos, curr_rot = self.get_matrix(self.target_frame, self.source_frame)
         if T_tracker_curr is None:
