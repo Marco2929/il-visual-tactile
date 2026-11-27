@@ -310,3 +310,25 @@ jobs:
   started_at: '2026-11-11 15:10:41'
   log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261111_151041_prg_0012_cls_prioritized_local_pc.log
   finished_at: '2026-11-11 15:52:59'
+- id: 0031_abs_wrist_pc_inv_ctrl
+  alg: maniflow_multimodal_policy
+  task: foil_lifting_wrist_recorded_action
+  dataset: foil_lifting_box_inv_ctrl.zarr
+  extra_args: ''
+  seed: 0
+  status: completed
+  worker: local_pc
+  started_at: '2026-11-26 12:50:57'
+  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261126_125057_0031_abs_wrist_pc_inv_ctrl_local_pc.log
+  finished_at: '2026-11-26 14:55:57'
+- id: 0032_abs_wrist_pc_inv_ctrl_k20
+  alg: maniflow_multimodal_policy
+  task: foil_lifting_wrist_recorded_action
+  dataset: foil_lifting_box_inv_ctrl_k20.zarr
+  extra_args: ''
+  seed: 0
+  status: completed
+  worker: local_pc
+  started_at: '2026-11-27 09:35:49'
+  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261127_093549_0032_abs_wrist_pc_inv_ctrl_k20_local_pc.log
+  finished_at: '2026-11-27 13:34:04'
