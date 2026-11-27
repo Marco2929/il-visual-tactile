@@ -1,3 +1,6 @@
+# Secrets & Tokens
+.hf_token
+
 # Python, IDE & Agent Caches
 **/__pycache__/
 *.py[cod]
@@ -22,6 +25,7 @@ src/senseglove/guard/logs/
 *.pdf
 *.svo
 *.svo2
+*.rrd
 
 # Große Datensätze und Model-Outputs (Lifecycle-Struktur)
 data/recording/episodes/
@@ -31,6 +35,7 @@ data/datasets/zarr_datasets/
 data/datasets/dataset_builder/cache/
 data/training/models/
 data/training/logs/
+data/outputs/rerun/
 data/experiments/
 
 # Rollouts (Rohdaten in runs/ und reports ignorieren, tools, viz und analysis behalten)
