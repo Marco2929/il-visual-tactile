@@ -158,6 +158,11 @@ export interface EvalDryrunModeSummary {
   cv_target?: number | null
   cv_actual: number | null
   speed_ratio: number | null
+  descent_vz_mms?: number | null
+  descent_vz_demo_mms?: number | null
+  descent_vz_ratio?: number | null
+  descent_time_s?: number | null
+  sawtooth_dip_pct?: number | null
   hand_desync_deg: number | null
   workspace_violations: number
   quat_invalid?: number
@@ -269,6 +274,8 @@ export interface RealRolloutAggregate {
   success_rate: number | null
   failure_modes: Record<string, number>
   behavior_means: Record<string, number | null>
+  descent_vz_mms?: number | null
+  descent_time_s?: number | null
   groups: string[]
   epoch?: number | null
   rollouts: RealRolloutItem[]
@@ -306,6 +313,7 @@ export interface DiscoveredRun {
 }
 
 export interface EvalOverviewRun extends DiscoveredRun {
+  archived?: boolean
   has_eval: boolean
   has_traces: boolean
   has_report: boolean
@@ -317,6 +325,8 @@ export interface EvalOverviewResponse {
   ok: boolean
   runs: EvalOverviewRun[]
   n_total: number
+  n_active?: number
+  n_archived?: number
   n_evaluated: number
   n_with_real_rollouts: number
   eval_process: ProcessStatus

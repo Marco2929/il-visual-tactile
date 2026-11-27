@@ -84,8 +84,14 @@ const EpochSweepChart: React.FC<{
 }> = ({ rows, bestEpoch, realByCkpt, theme }) => {
   const [metric, setMetric] = useState<'pos_mae_mm' | 'hand_mae_deg' | 'val_action_mse'>('pos_mae_mm')
   const [showPhases, setShowPhases] = useState(true)
+  const [skipEp0, setSkipEp0] = useState(true)
+  const [zoomY, setZoomY] = useState(true)
 
-  const sorted = useMemo(() => [...rows].sort((a, b) => a.epoch - b.epoch), [rows])
+  const hasEp0 = useMemo(() => rows.length > 2 && rows.some((r) => r.epoch === 0), [rows])
+  const sorted = useMemo(() => {
+    const s = [...rows].sort((a, b) => a.epoch - b.epoch)
+    return skipEp0 && hasEp0 ? s.filter((r) => r.epoch > 0) : s
+  }, [rows, skipEp0, hasEp0])
   const W = 540
   const H = 220
   const padL = 46
@@ -106,9 +112,10 @@ const EpochSweepChart: React.FC<{
   const phaseSeries = useMemo(() => {
     if (!showPhases || metric === 'hand_mae_deg') return []
     const keys = [
-      { k: 'xy_search', label: 'XY Search', color: '#38bdf8' },
-      { k: 'descend_grasp', label: 'Grasp', color: '#f59e0b' },
-      { k: 'lift', label: 'Lift', color: '#a78bfa' },
+      { k: 'approach', label: 'Approach', color: '#38bdf8' },
+      { k: 'search', label: 'Search', color: '#f59e0b' },
+      { k: 'transition', label: 'Grasp', color: '#f43f5e' },
+      { k: 'hold', label: 'Hold/Lift', color: '#a78bfa' },
     ]
     return keys.map(({ k, label, color }) => ({
       label,
@@ -140,8 +147,11 @@ const EpochSweepChart: React.FC<{
   ]
   const minEp = Math.min(...mainPts.map((p) => p.ep))
   const maxEp = Math.max(...mainPts.map((p) => p.ep))
-  const yMin = 0
-  const yMax = Math.max(...allVals) * 1.12 || 1
+  const vMinRaw = Math.min(...allVals)
+  const vMaxRaw = Math.max(...allVals)
+  const vSpan = Math.max(vMaxRaw - vMinRaw, vMaxRaw * 0.08, 1e-4)
+  const yMin = zoomY ? Math.max(0, vMinRaw - vSpan * 0.18) : 0
+  const yMax = vMaxRaw + vSpan * 0.14 || 1
 
   const xOf = (ep: number) =>
     maxEp === minEp ? padL + plotW / 2 : padL + ((ep - minEp) / (maxEp - minEp)) * plotW
@@ -191,17 +201,39 @@ const EpochSweepChart: React.FC<{
             </button>
           ))}
         </div>
-        {metric !== 'hand_mae_deg' && (
-          <label className="flex items-center gap-1.5 text-[11px] text-slate-400 cursor-pointer">
+        <div className="flex items-center gap-3">
+          {hasEp0 && (
+            <label className="flex items-center gap-1 text-[11px] text-slate-400 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={skipEp0}
+                onChange={(e) => setSkipEp0(e.target.checked)}
+                className="accent-sky-500"
+              />
+              Skip E0
+            </label>
+          )}
+          <label className="flex items-center gap-1 text-[11px] text-slate-400 cursor-pointer">
             <input
               type="checkbox"
-              checked={showPhases}
-              onChange={(e) => setShowPhases(e.target.checked)}
+              checked={zoomY}
+              onChange={(e) => setZoomY(e.target.checked)}
               className="accent-sky-500"
             />
-            Phases
+            Zoom Y
           </label>
-        )}
+          {metric !== 'hand_mae_deg' && (
+            <label className="flex items-center gap-1 text-[11px] text-slate-400 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={showPhases}
+                onChange={(e) => setShowPhases(e.target.checked)}
+                className="accent-sky-500"
+              />
+              Phases
+            </label>
+          )}
+        </div>
       </div>
 
       <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-auto select-none">
@@ -218,19 +250,28 @@ const EpochSweepChart: React.FC<{
           )
         })}
 
-        {phaseSeries.map((s) =>
-          s.pts.length > 1 ? (
-            <path
-              key={s.label}
-              d={pathOf(s.pts)}
-              fill="none"
-              stroke={s.color}
-              strokeWidth={1.5}
-              strokeDasharray="4 3"
-              opacity={0.75}
-            />
-          ) : null,
-        )}
+        {phaseSeries.map((s) => (
+          <g key={s.label}>
+            {s.pts.length > 1 && (
+              <path
+                d={pathOf(s.pts)}
+                fill="none"
+                stroke={s.color}
+                strokeWidth={1.6}
+                strokeDasharray="4 3"
+                opacity={0.85}
+              />
+            )}
+            {s.pts.map((p) => (
+              <circle key={`${s.label}-${p.ep}`} cx={xOf(p.ep)} cy={yOf(p.v)} r={2.4} fill={s.color} opacity={0.9}>
+                <title>
+                  {s.label} Ep {p.ep}: {p.v.toFixed(digits)}
+                  {unit}
+                </title>
+              </circle>
+            ))}
+          </g>
+        ))}
 
         {mainPts.length > 1 && (
           <path d={pathOf(mainPts)} fill="none" stroke="#10b981" strokeWidth={2.5} strokeLinejoin="round" />
@@ -300,13 +341,16 @@ const EpochSweepChart: React.FC<{
         {showPhases && metric !== 'hand_mae_deg' && (
           <>
             <span className="flex items-center gap-1">
-              <span className="inline-block w-2.5 h-0.5 bg-sky-400" /> XY Search
+              <span className="inline-block w-2.5 h-0.5 bg-sky-400" /> Approach
             </span>
             <span className="flex items-center gap-1">
-              <span className="inline-block w-2.5 h-0.5 bg-amber-400" /> Grasp
+              <span className="inline-block w-2.5 h-0.5 bg-amber-400" /> Search
             </span>
             <span className="flex items-center gap-1">
-              <span className="inline-block w-2.5 h-0.5 bg-violet-400" /> Lift
+              <span className="inline-block w-2.5 h-0.5 bg-rose-500" /> Grasp
+            </span>
+            <span className="flex items-center gap-1">
+              <span className="inline-block w-2.5 h-0.5 bg-violet-400" /> Hold/Lift
             </span>
           </>
         )}
@@ -463,6 +507,66 @@ const DryRunTrajectoryChart: React.FC<{
   const zErr = m.z_min_err_mm
   const execColor = zErr !== null && zErr !== undefined && zErr < -15 ? '#ef4444' : '#10b981'
 
+  // Height-banded descent speed (middle 70% of Z drop, stop-time independent) + Sawtooth chunk dip %
+  const epKin = (() => {
+    const ts = d.t_s
+    const zs = d.z_exec_mm
+    const zd = d.z_demo_mm
+    const vs = d.v_exec_mms
+    const cts = d.chunk_t_s ?? []
+    const calcDescent = (tArr: number[], zArr: number[]) => {
+      if (zArr.length < 8) return null
+      let iMin = 0
+      for (let i = 1; i < zArr.length; i++) if (zArr[i] < zArr[iMin]) iMin = i
+      if (iMin < 4) return null
+      const z0 = zArr[0]
+      const zMinV = zArr[iMin]
+      const drop = z0 - zMinV
+      if (drop < 30) return null
+      const zHi = z0 - 0.15 * drop
+      const zLo = zMinV + 0.15 * drop
+      let iHi = -1
+      let iLo = -1
+      for (let i = 0; i <= iMin; i++) {
+        if (iHi < 0 && zArr[i] <= zHi) iHi = i
+        if (iLo < 0 && zArr[i] <= zLo) iLo = i
+      }
+      if (iHi < 0 || iLo <= iHi) return null
+      const dt = tArr[iLo] - tArr[iHi]
+      if (dt <= 0.05) return null
+      return { vz: (zArr[iHi] - zArr[iLo]) / dt, dt }
+    }
+    const execD = calcDescent(ts, zs)
+    const demoD = calcDescent(ts, zd)
+    const dips: number[] = []
+    const tEnd = ts[ts.length - 1] ?? 0
+    for (let k = 0; k < cts.length; k++) {
+      const ct = cts[k]
+      const ctNext = k + 1 < cts.length ? cts[k + 1] : tEnd
+      if (ctNext - ct < 0.3) continue
+      const seamV: number[] = []
+      const midV: number[] = []
+      for (let i = 0; i < ts.length; i++) {
+        if (ts[i] >= ct && ts[i] <= ct + 0.2) seamV.push(vs[i])
+        else if (ts[i] >= ct + 0.22 && ts[i] <= ctNext - 0.05) midV.push(vs[i])
+      }
+      if (seamV.length && midV.length) {
+        midV.sort((a, b) => a - b)
+        const vMid = midV[Math.floor(midV.length / 2)]
+        const vSeam = Math.min(...seamV)
+        if (vMid > 25) dips.push(((vMid - vSeam) / vMid) * 100)
+      }
+    }
+    dips.sort((a, b) => a - b)
+    const sawDip = dips.length ? dips[Math.floor(dips.length / 2)] : null
+    return {
+      vz: execD?.vz ?? null,
+      dt: execD?.dt ?? null,
+      ratio: execD && demoD && demoD.vz > 1 ? execD.vz / demoD.vz : null,
+      sawDip,
+    }
+  })()
+
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -505,7 +609,7 @@ const DryRunTrajectoryChart: React.FC<{
       </div>
 
       {/* Inline KPI strip for selected episode */}
-      <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
         <div className="bg-[#0b1120]/80 border border-slate-800 rounded-xl px-3 py-2">
           <div className="text-[10px] text-slate-400 uppercase font-semibold">Z-Min Error</div>
           <div
@@ -520,6 +624,27 @@ const DryRunTrajectoryChart: React.FC<{
             {fmtSigned(zErr, 1, ' mm')}
           </div>
         </div>
+        <div className="bg-[#0b1120]/80 border border-slate-800 rounded-xl px-3 py-2" title="Vertical descent speed across middle 70% of Z drop (independent of stop timing)">
+          <div className="text-[10px] text-slate-400 uppercase font-semibold">Descent Speed</div>
+          <div className="text-sm font-extrabold tabular-mono text-slate-100">
+            {fmtNum(epKin.vz, 0, ' mm/s')}
+            {epKin.ratio !== null && <span className="text-[10px] text-slate-400 ml-1">({epKin.ratio.toFixed(2)}×)</span>}
+          </div>
+        </div>
+        <div className="bg-[#0b1120]/80 border border-slate-800 rounded-xl px-3 py-2" title="Median speed drop right after chunk boundaries vs. mid-chunk speed (0% = smooth, >15% = sawtooth)">
+          <div className="text-[10px] text-slate-400 uppercase font-semibold">Sawtooth Dip</div>
+          <div
+            className={`text-sm font-extrabold tabular-mono ${
+              epKin.sawDip !== null && epKin.sawDip > 20
+                ? 'text-amber-400'
+                : epKin.sawDip !== null && epKin.sawDip <= 8
+                ? 'text-emerald-400'
+                : 'text-slate-100'
+            }`}
+          >
+            {epKin.sawDip !== null ? `${Math.max(0, epKin.sawDip).toFixed(0)}%` : '–'}
+          </div>
+        </div>
         <div className="bg-[#0b1120]/80 border border-slate-800 rounded-xl px-3 py-2">
           <div className="text-[10px] text-slate-400 uppercase font-semibold">Seam Pullback</div>
           <div className="text-sm font-extrabold tabular-mono text-slate-100">
@@ -527,12 +652,8 @@ const DryRunTrajectoryChart: React.FC<{
           </div>
         </div>
         <div className="bg-[#0b1120]/80 border border-slate-800 rounded-xl px-3 py-2">
-          <div className="text-[10px] text-slate-400 uppercase font-semibold">Speed CV (Smooth)</div>
+          <div className="text-[10px] text-slate-400 uppercase font-semibold">Speed CV</div>
           <div className="text-sm font-extrabold tabular-mono text-slate-100">{fmtNum(m.cv_actual, 2)}</div>
-        </div>
-        <div className="bg-[#0b1120]/80 border border-slate-800 rounded-xl px-3 py-2">
-          <div className="text-[10px] text-slate-400 uppercase font-semibold">Speed Ratio</div>
-          <div className="text-sm font-extrabold tabular-mono text-slate-100">{fmtNum(m.speed_ratio, 2, '×')}</div>
         </div>
         <div className="bg-[#0b1120]/80 border border-slate-800 rounded-xl px-3 py-2">
           <div className="text-[10px] text-slate-400 uppercase font-semibold">Hand Desync</div>
@@ -687,7 +808,14 @@ const DryRunTrajectoryChart: React.FC<{
 // ============================================================================
 // Chart 4: Offline <-> Real Hardware Scatter Plot
 // ============================================================================
-type ScatterXKey = 'z_min_err' | 'pos_mae' | 'seam_pullback' | 'cv_actual' | 'val_mse'
+type ScatterXKey =
+  | 'z_min_err'
+  | 'descent_vz'
+  | 'sawtooth_dip'
+  | 'seam_pullback'
+  | 'pos_mae'
+  | 'cv_actual'
+  | 'val_mse'
 
 const OfflineRealScatterChart: React.FC<{
   runs: EvalOverviewRun[]
@@ -700,10 +828,13 @@ const OfflineRealScatterChart: React.FC<{
   const getX = (r: EvalOverviewRun): number | null => {
     const ev = r.eval_summary
     if (!ev) return null
-    if (xKey === 'z_min_err') return ev.dryrun?.closed_loop?.z_min_err_p50_mm ?? null
+    const cl = ev.dryrun?.closed_loop
+    if (xKey === 'z_min_err') return cl?.z_min_err_p50_mm ?? null
+    if (xKey === 'descent_vz') return cl?.descent_vz_mms ?? null
+    if (xKey === 'sawtooth_dip') return cl?.sawtooth_dip_pct !== null && cl?.sawtooth_dip_pct !== undefined ? Math.max(0, cl.sawtooth_dip_pct) : null
     if (xKey === 'pos_mae') return ev.best_pos_mae_mm ?? null
-    if (xKey === 'seam_pullback') return ev.dryrun?.closed_loop?.seam_pullback_p50_mm ?? null
-    if (xKey === 'cv_actual') return ev.dryrun?.closed_loop?.cv_actual ?? null
+    if (xKey === 'seam_pullback') return cl?.seam_pullback_p50_mm ?? null
+    if (xKey === 'cv_actual') return cl?.cv_actual ?? null
     return ev.best_val_action_mse ?? null
   }
 
@@ -720,22 +851,29 @@ const OfflineRealScatterChart: React.FC<{
           y: sr,
           nJudged: rr?.n_judged ?? 0,
           nRollouts: rr?.n_rollouts ?? 0,
+          realVz: rr?.descent_vz_mms ?? null,
           actionType: runActionType(r) || 'unknown',
         }
       })
       .filter((p): p is NonNullable<typeof p> => p !== null)
   }, [runs, xKey])
 
-  const W = 540
-  const H = 230
-  const padL = 46
-  const padR = 18
-  const padT = 18
-  const padB = 42
+  // Wide aspect ratio matching the full-width card so text stays crisp and never overlaps
+  const W = 880
+  const H = 300
+  const padL = 52
+  const padR = 32
+  const padT = 22
+  const plotH = 178
+  const plotBottom = padT + plotH // 200
+  const xTickY = plotBottom + 16  // 216
+  const sepY = plotBottom + 32    // 232
+  const untestedY = plotBottom + 66 // 266
   const plotW = W - padL - padR
-  const plotH = H - padT - padB
+
   const gridCol = theme === 'dark' ? '#1e293b' : '#e2e8f0'
   const textCol = theme === 'dark' ? '#94a3b8' : '#475569'
+  const laneBg = theme === 'dark' ? '#0b1120' : '#f1f5f9'
 
   if (!pts.length) {
     return (
@@ -751,14 +889,15 @@ const OfflineRealScatterChart: React.FC<{
   if (xKey === 'z_min_err') {
     xMin = Math.min(xMin, -25)
     xMax = Math.max(xMax, 25)
+  } else if (xKey === 'sawtooth_dip' || xKey === 'descent_vz') {
+    xMin = Math.min(xMin, 0)
   }
-  const xPad = Math.max(xKey === 'val_mse' ? 0.005 : xKey === 'cv_actual' ? 0.1 : 5, (xMax - xMin) * 0.14)
+  const xPad = Math.max(xKey === 'val_mse' ? 0.005 : xKey === 'cv_actual' ? 0.08 : 8, (xMax - xMin) * 0.12)
   xMin -= xPad
   xMax += xPad
 
   const xOf = (x: number) => padL + ((x - xMin) / (xMax - xMin)) * plotW
   const yOf = (pct: number) => padT + plotH - (pct / 100) * plotH
-  const untestedY = H - 15
 
   const colorOf = (at: string) =>
     at === 'inverse_controller'
@@ -769,23 +908,72 @@ const OfflineRealScatterChart: React.FC<{
 
   const xLabel =
     xKey === 'z_min_err'
-      ? 'Dry-Run Z-Min Error (mm) — 0 mm ideal'
+      ? 'Dry-Run Z-Min Error (mm) — 0 mm ideal, green = safe corridor (-15..+18 mm)'
+      : xKey === 'descent_vz'
+      ? 'Height-Banded Descent Speed (mm/s, middle 70% of Z drop) — ~85–95 mm/s matches demo'
+      : xKey === 'sawtooth_dip'
+      ? 'Sawtooth Chunk Dip (% speed drop at chunk seams) — 0% = smooth, >15% = start-stop'
       : xKey === 'pos_mae'
-      ? '3D Pos MAE (mm) — lower is better'
+      ? '3D Position MAE (mm) — lower is better'
       : xKey === 'seam_pullback'
-      ? 'Seam Pullback (mm) — 0 mm ideal'
+      ? 'Chunk Seam Pullback (mm) — 0 mm ideal, negative = backward jerk'
       : xKey === 'cv_actual'
-      ? 'Speed CV — lower is smoother'
-      : 'Val Action MSE (norm.)'
+      ? 'Speed CV (smoothness) — lower is smoother'
+      : 'Validation Action MSE (normalized)'
+
+  // Greedy label placement so nearby points never collide
+  const placed = (() => {
+    const items = pts.map((p) => {
+      const cx = xOf(p.x)
+      const cy = p.y !== null ? yOf(p.y) : untestedY
+      const r = p.y !== null ? Math.min(11, 5.5 + Math.sqrt(p.nJudged) * 1.3) : 5.5
+      return { ...p, cx, cy, r, labelX: cx, labelY: cy - r - 6, anchor: 'middle' as 'middle' | 'start' | 'end' }
+    })
+    items.sort((a, b) => a.cx - b.cx)
+    const boxes: Array<{ x0: number; x1: number; y0: number; y1: number }> = []
+    for (const it of items) {
+      const lbl = runShortLabel(it.run)
+      const halfW = Math.max(36, lbl.length * 3.6)
+      const candidates = [
+        { dx: 0, dy: -(it.r + 7) },
+        { dx: 0, dy: it.r + 14 },
+        { dx: 0, dy: -(it.r + 20) },
+        { dx: it.r + halfW + 4, dy: 3 },
+        { dx: -(it.r + halfW + 4), dy: 3 },
+        { dx: 0, dy: it.r + 27 },
+      ]
+      let chosen = candidates[0]
+      for (const c of candidates) {
+        const lx = Math.max(padL + halfW, Math.min(W - padR - halfW, it.cx + c.dx))
+        const ly = it.cy + c.dy
+        if (it.y !== null && (ly < padT + 4 || ly > plotBottom - 4)) continue
+        if (it.y === null && (ly < sepY + 18 || ly > H - 6)) continue
+        const box = { x0: lx - halfW, x1: lx + halfW, y0: ly - 9, y1: ly + 3 }
+        const hit = boxes.some((b) => !(box.x1 < b.x0 || box.x0 > b.x1 || box.y1 < b.y0 || box.y0 > b.y1))
+        if (!hit) {
+          chosen = c
+          break
+        }
+      }
+      const lx = Math.max(padL + halfW, Math.min(W - padR - halfW, it.cx + chosen.dx))
+      const ly = it.cy + chosen.dy
+      it.labelX = lx
+      it.labelY = ly
+      boxes.push({ x0: lx - halfW, x1: lx + halfW, y0: ly - 9, y1: ly + 3 })
+    }
+    return items
+  })()
 
   return (
-    <div className="space-y-2">
+    <div className="space-y-2.5">
       <div className="flex flex-wrap items-center gap-1 bg-[#0b1120] p-0.5 rounded-lg border border-slate-800 w-fit">
         {(
           [
             ['z_min_err', 'Z-Min Err'],
-            ['pos_mae', 'Pos MAE'],
+            ['descent_vz', 'Descent Speed'],
+            ['sawtooth_dip', 'Sawtooth Dip'],
             ['seam_pullback', 'Pullback'],
+            ['pos_mae', 'Pos MAE'],
             ['cv_actual', 'Smooth CV'],
             ['val_mse', 'Val MSE'],
           ] as const
@@ -794,7 +982,7 @@ const OfflineRealScatterChart: React.FC<{
             key={k}
             type="button"
             onClick={() => setXKey(k)}
-            className={`px-2 py-1 rounded text-[11px] font-bold cursor-pointer ${
+            className={`px-2.5 py-1 rounded text-[11px] font-bold cursor-pointer ${
               xKey === k ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-slate-200'
             }`}
           >
@@ -803,110 +991,139 @@ const OfflineRealScatterChart: React.FC<{
         ))}
       </div>
 
-      <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-auto select-none">
-        {xKey === 'z_min_err' && (
+      <div className="bg-[#0b1120]/70 rounded-xl border border-slate-800 p-2">
+        <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-auto max-h-[320px] select-none">
+          {/* Safe corridor highlight */}
+          {xKey === 'z_min_err' && (
+            <rect
+              x={Math.max(padL, xOf(-15))}
+              y={padT}
+              width={Math.max(0, Math.min(W - padR, xOf(18)) - Math.max(padL, xOf(-15)))}
+              height={plotH}
+              fill="#10b981"
+              opacity={0.09}
+            />
+          )}
+          {xKey === 'sawtooth_dip' && (
+            <rect
+              x={padL}
+              y={padT}
+              width={Math.max(0, Math.min(W - padR, xOf(10)) - padL)}
+              height={plotH}
+              fill="#10b981"
+              opacity={0.08}
+            />
+          )}
+
+          {/* Horizontal Y gridlines (0..100% Real Rollout Success Rate) */}
+          {[0, 25, 50, 75, 100].map((v) => {
+            const y = yOf(v)
+            return (
+              <g key={v}>
+                <line x1={padL} x2={W - padR} y1={y} y2={y} stroke={gridCol} strokeWidth={1} />
+                <text x={padL - 8} y={y + 3.5} textAnchor="end" fontSize={10.5} fill={textCol} className="tabular-mono">
+                  {v}%
+                </text>
+              </g>
+            )
+          })}
+
+          {/* Vertical 0 reference line */}
+          {(xKey === 'z_min_err' || xKey === 'seam_pullback') && xMin < 0 && xMax > 0 && (
+            <line x1={xOf(0)} x2={xOf(0)} y1={padT} y2={plotBottom} stroke="#64748b" strokeDasharray="4 4" strokeWidth={1.1} />
+          )}
+
+          {/* X-axis tick labels strictly below plotBottom */}
+          {[0, 0.2, 0.4, 0.6, 0.8, 1].map((f) => {
+            const xv = xMin + (xMax - xMin) * f
+            const suffix = xKey === 'sawtooth_dip' ? '%' : ''
+            return (
+              <g key={f}>
+                <line x1={xOf(xv)} x2={xOf(xv)} y1={plotBottom} y2={plotBottom + 4} stroke={gridCol} strokeWidth={1} />
+                <text
+                  x={xOf(xv)}
+                  y={xTickY}
+                  textAnchor="middle"
+                  fontSize={10}
+                  fill={textCol}
+                  className="tabular-mono"
+                >
+                  {xv.toFixed(xKey === 'val_mse' ? 3 : xKey === 'cv_actual' ? 2 : 0)}
+                  {suffix}
+                </text>
+              </g>
+            )
+          })}
+
+          {/* Dedicated footer band for evaluated models without judged real rollouts yet */}
           <rect
-            x={Math.max(padL, xOf(-15))}
-            y={padT}
-            width={Math.max(0, Math.min(W - padR, xOf(18)) - Math.max(padL, xOf(-15)))}
-            height={plotH}
-            fill="#10b981"
-            opacity={0.08}
+            x={padL}
+            y={sepY}
+            width={plotW}
+            height={H - sepY - 6}
+            rx={8}
+            fill={laneBg}
+            stroke={gridCol}
+            strokeDasharray="3 3"
           />
-        )}
+          <text x={padL + 10} y={sepY + 14} fontSize={9.5} fontWeight={600} fill={textCol}>
+            Evaluated offline only (not yet judged on robot)
+          </text>
 
-        {[0, 25, 50, 75, 100].map((v) => {
-          const y = yOf(v)
-          return (
-            <g key={v}>
-              <line x1={padL} x2={W - padR} y1={y} y2={y} stroke={gridCol} strokeWidth={1} />
-              <text x={padL - 6} y={y + 3.5} textAnchor="end" fontSize={9.5} fill={textCol} className="tabular-mono">
-                {v}%
-              </text>
-            </g>
-          )
-        })}
-
-        {(xKey === 'z_min_err' || xKey === 'seam_pullback') && xMin < 0 && xMax > 0 && (
-          <line x1={xOf(0)} x2={xOf(0)} y1={padT} y2={padT + plotH} stroke="#64748b" strokeDasharray="3 3" strokeWidth={1} />
-        )}
-
-        <line x1={padL} x2={W - padR} y1={untestedY - 9} y2={untestedY - 9} stroke={gridCol} strokeDasharray="2 3" />
-        <text x={padL} y={untestedY - 12} fontSize={8.5} fill={textCol}>
-          Not yet judged on real hardware:
-        </text>
-
-        {pts.map((p) => {
-          const cx = xOf(p.x)
-          const cy = p.y !== null ? yOf(p.y) : untestedY
-          const isSel = p.run.run_dir === selectedRunDir
-          const r = p.y !== null ? Math.min(11, 5 + Math.sqrt(p.nJudged) * 1.4) : 4.5
-          const col = colorOf(p.actionType)
-          return (
-            <g
-              key={p.run.run_dir}
-              onClick={() => onSelectRun(p.run.run_dir)}
-              className="cursor-pointer"
-            >
-              {isSel && <circle cx={cx} cy={cy} r={r + 4} fill="none" stroke="#fbbf24" strokeWidth={2} />}
-              <circle
-                cx={cx}
-                cy={cy}
-                r={r}
-                fill={col}
-                fillOpacity={p.y !== null ? 0.85 : 0.45}
-                stroke={theme === 'dark' ? '#0b1120' : '#ffffff'}
-                strokeWidth={1.5}
+          {/* Points + non-overlapping labels */}
+          {placed.map((p) => {
+            const isSel = p.run.run_dir === selectedRunDir
+            const col = colorOf(p.actionType)
+            return (
+              <g
+                key={p.run.run_dir}
+                onClick={() => onSelectRun(p.run.run_dir)}
+                className="cursor-pointer"
               >
-                <title>
-                  {runDisplayName(p.run)} | {xKey}={p.x.toFixed(2)} | Real:{' '}
-                  {p.y !== null ? `${p.y.toFixed(0)}% (n=${p.nJudged})` : 'untested / unlabelled'}
-                </title>
-              </circle>
-              <text
-                x={cx}
-                y={cy - r - 3}
-                textAnchor="middle"
-                fontSize={8.5}
-                fontWeight={isSel ? 700 : 500}
-                fill={isSel ? '#fbbf24' : textCol}
-                className="tabular-mono"
-              >
-                {runShortLabel(p.run)}
-              </text>
-            </g>
-          )
-        })}
+                {isSel && <circle cx={p.cx} cy={p.cy} r={p.r + 4.5} fill="none" stroke="#fbbf24" strokeWidth={2} />}
+                <circle
+                  cx={p.cx}
+                  cy={p.cy}
+                  r={p.r}
+                  fill={col}
+                  fillOpacity={p.y !== null ? 0.88 : 0.6}
+                  stroke={theme === 'dark' ? '#0b1120' : '#ffffff'}
+                  strokeWidth={1.6}
+                >
+                  <title>
+                    {runDisplayName(p.run)} | {xKey}={p.x.toFixed(2)} | Real:{' '}
+                    {p.y !== null ? `${p.y.toFixed(0)}% (n=${p.nJudged})` : 'not judged yet'}
+                    {p.realVz !== null ? ` | Real Descent: ${p.realVz.toFixed(0)} mm/s` : ''}
+                  </title>
+                </circle>
+                <text
+                  x={p.labelX}
+                  y={p.labelY}
+                  textAnchor={p.anchor}
+                  fontSize={10}
+                  fontWeight={isSel ? 700 : 600}
+                  fill={isSel ? '#fbbf24' : textCol}
+                  className="tabular-mono"
+                >
+                  {runShortLabel(p.run)}
+                </text>
+              </g>
+            )
+          })}
+        </svg>
+      </div>
 
-        {[0, 0.25, 0.5, 0.75, 1].map((f) => {
-          const xv = xMin + (xMax - xMin) * f
-          return (
-            <text
-              key={f}
-              x={xOf(xv)}
-              y={padT + plotH + 12}
-              textAnchor="middle"
-              fontSize={9}
-              fill={textCol}
-              className="tabular-mono"
-            >
-              {xv.toFixed(xKey === 'val_mse' ? 3 : xKey === 'cv_actual' ? 2 : 0)}
-            </text>
-          )
-        })}
-      </svg>
-
-      <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-400">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
         <span>{xLabel}</span>
         <div className="flex items-center gap-3">
-          <span className="flex items-center gap-1">
-            <span className="inline-block w-2 h-2 rounded-full bg-sky-400" /> state+1
+          <span className="flex items-center gap-1.5">
+            <span className="inline-block w-2.5 h-2.5 rounded-full bg-sky-400" /> state+1
           </span>
-          <span className="flex items-center gap-1">
-            <span className="inline-block w-2 h-2 rounded-full bg-rose-500" /> recorded
+          <span className="flex items-center gap-1.5">
+            <span className="inline-block w-2.5 h-2.5 rounded-full bg-rose-500" /> recorded
           </span>
-          <span className="flex items-center gap-1">
-            <span className="inline-block w-2 h-2 rounded-full bg-emerald-500" /> inv_ctrl
+          <span className="flex items-center gap-1.5">
+            <span className="inline-block w-2.5 h-2.5 rounded-full bg-emerald-500" /> inv_ctrl
           </span>
         </div>
       </div>
@@ -921,6 +1138,9 @@ export const EvalTab: React.FC<Props> = ({ theme, initialRunDir, onUseInDeploy, 
   const [overview, setOverview] = useState<EvalOverviewResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [selectedRunDir, setSelectedRunDir] = useState<string | null>(initialRunDir ?? null)
+  const [modelTab, setModelTab] = useState<'active' | 'older'>('active')
+  const [includeOlderInScatter, setIncludeOlderInScatter] = useState(false)
+  const [togglingArchiveDir, setTogglingArchiveDir] = useState<string | null>(null)
   const [search, setSearch] = useState('')
   const [filterMode, setFilterMode] = useState<'all' | 'evaluated' | 'with_rollouts'>('all')
 
@@ -939,7 +1159,8 @@ export const EvalTab: React.FC<Props> = ({ theme, initialRunDir, onUseInDeploy, 
       setOverview(res)
       setSelectedRunDir((prev) => {
         if (prev && res.runs.some((r) => r.run_dir === prev)) return prev
-        return res.runs[0]?.run_dir ?? null
+        const firstActive = res.runs.find((r) => !r.archived)
+        return firstActive?.run_dir ?? res.runs[0]?.run_dir ?? null
       })
     } catch (e) {
       onToast((e as Error).message, true)
@@ -955,13 +1176,22 @@ export const EvalTab: React.FC<Props> = ({ theme, initialRunDir, onUseInDeploy, 
   useEffect(() => {
     if (initialRunDir) {
       setSelectedRunDir(initialRunDir)
+      const match = overview?.runs.find((r) => r.run_dir === initialRunDir)
+      if (match) {
+        setModelTab(match.archived ? 'older' : 'active')
+      }
     }
-  }, [initialRunDir])
+  }, [initialRunDir, overview?.runs])
 
-  const selectedRun = useMemo(
-    () => overview?.runs.find((r) => r.run_dir === selectedRunDir) ?? overview?.runs[0] ?? null,
-    [overview, selectedRunDir],
-  )
+  const activeRuns = useMemo(() => (overview?.runs ?? []).filter((r) => !r.archived), [overview])
+  const olderRuns = useMemo(() => (overview?.runs ?? []).filter((r) => Boolean(r.archived)), [overview])
+  const tabRuns = modelTab === 'active' ? activeRuns : olderRuns
+
+  const selectedRun = useMemo(() => {
+    const inTab = tabRuns.find((r) => r.run_dir === selectedRunDir)
+    if (inTab) return inTab
+    return tabRuns[0] ?? overview?.runs.find((r) => r.run_dir === selectedRunDir) ?? null
+  }, [tabRuns, overview, selectedRunDir])
 
   useEffect(() => {
     let cancelled = false
@@ -1022,7 +1252,7 @@ export const EvalTab: React.FC<Props> = ({ theme, initialRunDir, onUseInDeploy, 
   const triggerEval = async (runDir: string) => {
     setStartingEval(true)
     try {
-      await apiPost('/api/eval/run', { run_dir: runDir, n_batches: 24, ablate_batches: 16, dryrun_episodes: 3 })
+      await apiPost('/api/eval/run', { run_dir: runDir, n_batches: 16, ablate_batches: 12, dryrun_episodes: 5 })
       setShowLogs(true)
       prevRunningRef.current = true
       onToast('Offline evaluation started (no hardware)')
@@ -1044,9 +1274,22 @@ export const EvalTab: React.FC<Props> = ({ theme, initialRunDir, onUseInDeploy, 
     }
   }
 
+  const toggleArchiveModel = async (run: EvalOverviewRun, nextArchived: boolean) => {
+    setTogglingArchiveDir(run.run_dir)
+    try {
+      await apiPost('/api/eval/archive', { run_dir: run.run_dir, archived: nextArchived })
+      onToast(nextArchived ? `Moved "${runDisplayName(run)}" to Older Models` : `Restored "${runDisplayName(run)}" to Active Models`)
+      await loadOverview()
+    } catch (e) {
+      onToast((e as Error).message, true)
+    } finally {
+      setTogglingArchiveDir(null)
+    }
+  }
+
   const filteredRuns = useMemo(() => {
     const q = search.trim().toLowerCase()
-    return (overview?.runs ?? []).filter((r) => {
+    return tabRuns.filter((r) => {
       if (filterMode === 'evaluated' && !r.has_eval) return false
       if (filterMode === 'with_rollouts' && !r.real_rollouts) return false
       if (
@@ -1059,7 +1302,12 @@ export const EvalTab: React.FC<Props> = ({ theme, initialRunDir, onUseInDeploy, 
       }
       return true
     })
-  }, [overview, search, filterMode])
+  }, [tabRuns, search, filterMode])
+
+  const scatterRuns = useMemo(() => {
+    if (modelTab === 'older') return olderRuns
+    return includeOlderInScatter ? overview?.runs ?? [] : activeRuns
+  }, [modelTab, includeOlderInScatter, overview, activeRuns, olderRuns])
 
   const ev = selectedRun?.eval_summary ?? null
   const gate = ev?.gate ?? null
@@ -1075,7 +1323,9 @@ export const EvalTab: React.FC<Props> = ({ theme, initialRunDir, onUseInDeploy, 
         <div className="bg-[#131c31] rounded-2xl border border-[#23324d] p-3.5 shadow-lg space-y-3">
           <div className="flex items-center justify-between">
             <div>
-              <h2 className="text-sm font-bold text-slate-100">Models ({overview?.n_total ?? 0})</h2>
+              <h2 className="text-sm font-bold text-slate-100">
+                {modelTab === 'active' ? `Active Models (${activeRuns.length})` : `Older Models (${olderRuns.length})`}
+              </h2>
               <p className="text-[11px] text-slate-400">
                 {overview?.n_evaluated ?? 0} evaluated · {overview?.n_with_real_rollouts ?? 0} with rollouts
               </p>
@@ -1086,6 +1336,42 @@ export const EvalTab: React.FC<Props> = ({ theme, initialRunDir, onUseInDeploy, 
               className="px-2 py-1 rounded-lg text-[11px] font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 cursor-pointer"
             >
               Reload
+            </button>
+          </div>
+
+          {/* Primary bucket tabs: Active vs Older Models */}
+          <div className="grid grid-cols-2 gap-1 bg-[#0b1120] p-1 rounded-xl border border-slate-800">
+            <button
+              type="button"
+              onClick={() => {
+                setModelTab('active')
+                if (activeRuns.length && !activeRuns.some((r) => r.run_dir === selectedRunDir)) {
+                  setSelectedRunDir(activeRuns[0].run_dir)
+                }
+              }}
+              className={`py-1.5 px-2 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                modelTab === 'active'
+                  ? 'bg-sky-600 text-white shadow'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Active ({activeRuns.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setModelTab('older')
+                if (olderRuns.length && !olderRuns.some((r) => r.run_dir === selectedRunDir)) {
+                  setSelectedRunDir(olderRuns[0].run_dir)
+                }
+              }}
+              className={`py-1.5 px-2 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                modelTab === 'older'
+                  ? 'bg-amber-600 text-white shadow'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Older Models ({olderRuns.length})
             </button>
           </div>
 
@@ -1120,6 +1406,13 @@ export const EvalTab: React.FC<Props> = ({ theme, initialRunDir, onUseInDeploy, 
 
           <div className="space-y-1.5 max-h-[640px] overflow-y-auto pr-1">
             {loading && <div className="text-xs text-slate-400 py-6 text-center">Loading models…</div>}
+            {!loading && filteredRuns.length === 0 && (
+              <div className="text-xs text-slate-400 py-6 text-center px-2">
+                {modelTab === 'older'
+                  ? 'No models in Older Models yet. Use "Move to Older" on any model to archive it here.'
+                  : 'No models match this filter.'}
+              </div>
+            )}
             {!loading &&
               filteredRuns.map((r) => {
                 const active = selectedRun?.run_dir === r.run_dir
@@ -1131,12 +1424,20 @@ export const EvalTab: React.FC<Props> = ({ theme, initialRunDir, onUseInDeploy, 
                   real && real.n_judged > 0 && real.success_rate !== null
                     ? `${Math.round(real.success_rate * 100)}%`
                     : null
+                const isBusyArchive = togglingArchiveDir === r.run_dir
 
                 return (
-                  <button
+                  <div
                     key={r.run_dir}
-                    type="button"
+                    role="button"
+                    tabIndex={0}
                     onClick={() => setSelectedRunDir(r.run_dir)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault()
+                        setSelectedRunDir(r.run_dir)
+                      }
+                    }}
                     title={r.run_name}
                     className={`w-full text-left p-2.5 rounded-xl border transition cursor-pointer ${
                       active
@@ -1151,28 +1452,46 @@ export const EvalTab: React.FC<Props> = ({ theme, initialRunDir, onUseInDeploy, 
                       </span>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-1 mt-1.5">
-                      {at && (
-                        <span className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold border ${atBadge.cls}`}>
-                          {atBadge.label}
+                    <div className="flex flex-wrap items-center justify-between gap-1 mt-1.5">
+                      <div className="flex flex-wrap items-center gap-1">
+                        {at && (
+                          <span className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold border ${atBadge.cls}`}>
+                            {atBadge.label}
+                          </span>
+                        )}
+                        <span className="px-1.5 py-0.5 rounded text-[9.5px] font-bold border bg-slate-900 border-slate-700 text-slate-300">
+                          {r.suggested_mode === 'deploy_relative' ? 'REL' : 'ABS'}
                         </span>
-                      )}
-                      <span className="px-1.5 py-0.5 rounded text-[9.5px] font-bold border bg-slate-900 border-slate-700 text-slate-300">
-                        {r.suggested_mode === 'deploy_relative' ? 'REL' : 'ABS'}
-                      </span>
-                      {real && (
-                        <span
-                          className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold border tabular-mono ${
-                            srPct !== null && (real.success_rate ?? 0) >= 0.7
-                              ? 'bg-emerald-950/70 border-emerald-600/60 text-emerald-300'
-                              : srPct !== null && (real.success_rate ?? 0) < 0.35
-                              ? 'bg-red-950/70 border-red-600/60 text-red-300'
-                              : 'bg-amber-950/70 border-amber-600/60 text-amber-300'
-                          }`}
-                        >
-                          Real {real.n_judged > 0 ? `${real.n_success}/${real.n_judged}` : `${real.n_rollouts}×`}
-                        </span>
-                      )}
+                        {real && (
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold border tabular-mono ${
+                              srPct !== null && (real.success_rate ?? 0) >= 0.7
+                                ? 'bg-emerald-950/70 border-emerald-600/60 text-emerald-300'
+                                : srPct !== null && (real.success_rate ?? 0) < 0.35
+                                ? 'bg-red-950/70 border-red-600/60 text-red-300'
+                                : 'bg-amber-950/70 border-amber-600/60 text-amber-300'
+                            }`}
+                          >
+                            Real {real.n_judged > 0 ? `${real.n_success}/${real.n_judged}` : `${real.n_rollouts}×`}
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isBusyArchive}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          toggleArchiveModel(r, !r.archived)
+                        }}
+                        title={r.archived ? 'Restore to Active Models' : 'Move to Older Models'}
+                        className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold border transition cursor-pointer disabled:opacity-50 ${
+                          r.archived
+                            ? 'bg-emerald-950/70 border-emerald-600/60 text-emerald-300 hover:bg-emerald-900/70'
+                            : 'bg-slate-900/90 border-slate-700 text-slate-400 hover:text-amber-300 hover:border-amber-500/60'
+                        }`}
+                      >
+                        {r.archived ? '← Active' : '→ Older'}
+                      </button>
                     </div>
 
                     {r.eval_summary && (
@@ -1181,7 +1500,7 @@ export const EvalTab: React.FC<Props> = ({ theme, initialRunDir, onUseInDeploy, 
                         <span>Z_err {fmtSigned(r.eval_summary.dryrun?.closed_loop?.z_min_err_p50_mm, 1, 'mm')}</span>
                       </div>
                     )}
-                  </button>
+                  </div>
                 )
               })}
           </div>
@@ -1238,6 +1557,11 @@ export const EvalTab: React.FC<Props> = ({ theme, initialRunDir, onUseInDeploy, 
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
                   <h2 className="text-base font-extrabold text-slate-100 truncate">{runDisplayName(selectedRun)}</h2>
+                  {selectedRun.archived && (
+                    <span className="px-2 py-0.5 rounded-full text-[11px] font-bold border bg-amber-950/70 border-amber-500/60 text-amber-300">
+                      OLDER
+                    </span>
+                  )}
                   <span className={`px-2.5 py-0.5 rounded-full text-xs font-extrabold border ${gatePillClass(gate?.status)}`}>
                     {gate ? `GATE: ${gate.status}` : 'NOT EVALUATED'}
                   </span>
@@ -1261,7 +1585,19 @@ export const EvalTab: React.FC<Props> = ({ theme, initialRunDir, onUseInDeploy, 
                 </div>
               </div>
 
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={togglingArchiveDir === selectedRun.run_dir}
+                  onClick={() => toggleArchiveModel(selectedRun, !selectedRun.archived)}
+                  className={`px-3 py-2 rounded-xl text-xs font-bold border cursor-pointer disabled:opacity-50 ${
+                    selectedRun.archived
+                      ? 'bg-emerald-950/70 hover:bg-emerald-900/70 text-emerald-200 border-emerald-600/60'
+                      : 'bg-slate-900 hover:bg-slate-800 text-amber-300 border-slate-700 hover:border-amber-500/60'
+                  }`}
+                >
+                  {selectedRun.archived ? '← Restore to Active' : '→ Move to Older'}
+                </button>
                 <button
                   type="button"
                   disabled={evalRunning || startingEval}
@@ -1327,10 +1663,12 @@ export const EvalTab: React.FC<Props> = ({ theme, initialRunDir, onUseInDeploy, 
                           </span>
                         </div>
                         <div className="text-lg font-extrabold text-slate-100 tabular-mono mt-1.5">
-                          {fmtSigned(cl?.seam_pullback_p50_mm, 1, ' mm')}
+                          {cl?.sawtooth_dip_pct !== null && cl?.sawtooth_dip_pct !== undefined
+                            ? `${Math.max(0, cl.sawtooth_dip_pct).toFixed(0)}% dip`
+                            : fmtSigned(cl?.seam_pullback_p50_mm, 1, ' mm')}
                         </div>
                         <div className="text-[10px] text-slate-400 tabular-mono mt-0.5">
-                          CV {fmtNum(cl?.cv_actual, 2)} · Spd {fmtNum(cl?.speed_ratio, 2, '×')}
+                          PB {fmtSigned(cl?.seam_pullback_p50_mm, 1, 'mm')} · Desc {fmtNum(cl?.descent_vz_mms, 0, 'mm/s')}
                         </div>
                       </div>
 
@@ -1448,6 +1786,14 @@ export const EvalTab: React.FC<Props> = ({ theme, initialRunDir, onUseInDeploy, 
                               </span>
                             ))}
                         </div>
+                        {(rr.descent_vz_mms !== null && rr.descent_vz_mms !== undefined) && (
+                          <div className="text-[10px] text-sky-300 tabular-mono">
+                            Descent: {rr.descent_vz_mms.toFixed(0)} mm/s ({fmtNum(rr.descent_time_s, 1, 's')})
+                            {cl?.descent_vz_mms !== null && cl?.descent_vz_mms !== undefined
+                              ? ` · Sim ${cl.descent_vz_mms.toFixed(0)}`
+                              : ''}
+                          </div>
+                        )}
                         {(rr.behavior_means.smoothness !== null || rr.behavior_means.accuracy !== null) && (
                           <div className="text-[10px] text-slate-400 tabular-mono">
                             Smooth: {fmtNum(rr.behavior_means.smoothness, 1)}/2 · Acc: {fmtNum(rr.behavior_means.accuracy, 1)}/2
@@ -1514,11 +1860,26 @@ export const EvalTab: React.FC<Props> = ({ theme, initialRunDir, onUseInDeploy, 
                     Click any point to inspect that model · green band = safe Z corridor (-15..+18 mm)
                   </p>
                 </div>
+                {modelTab === 'active' && olderRuns.length > 0 && (
+                  <label className="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={includeOlderInScatter}
+                      onChange={(e) => setIncludeOlderInScatter(e.target.checked)}
+                      className="accent-amber-500"
+                    />
+                    Include Older ({olderRuns.length})
+                  </label>
+                )}
               </div>
               <OfflineRealScatterChart
-                runs={overview?.runs ?? []}
+                runs={scatterRuns}
                 selectedRunDir={selectedRun.run_dir}
-                onSelectRun={setSelectedRunDir}
+                onSelectRun={(rd) => {
+                  const target = overview?.runs.find((r) => r.run_dir === rd)
+                  if (target) setModelTab(target.archived ? 'older' : 'active')
+                  setSelectedRunDir(rd)
+                }}
                 theme={theme}
               />
             </div>

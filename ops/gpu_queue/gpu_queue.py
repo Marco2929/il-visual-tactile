@@ -24,6 +24,12 @@ from typing import Any, Dict, List, Optional, Tuple
 import yaml
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "gpu_queue.yaml"
+_RSYNC_SSH = "ssh -o BatchMode=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3"
+
+
+def _rsync_cmd(*args: str) -> List[str]:
+    """Build a timeout- and keepalive-hardened rsync command so dead SSH links never hang the queue."""
+    return ["rsync", "-az", "--timeout=120", "-e", _RSYNC_SSH, *args]
 
 
 def now_str() -> str:
@@ -303,7 +309,7 @@ def run_postflight_eval(job: Dict[str, Any], settings: Dict[str, Any], log_f: Op
         "source /ros2_ws/venv/bin/activate && "
         "export PYTHONPATH=/ros2_ws/third_party/ManiFlow_Policy/ManiFlow:${PYTHONPATH:-} && "
         f"python3 /ros2_ws/third_party/ManiFlow_Policy/ManiFlow/scripts/eval_run.py "
-        f"--run-dir '{container_run_dir}' --n-batches 6 --ablate-batches 8"
+        f"--run-dir '{container_run_dir}'"
     )
     cmd = ["docker", "exec", "ros2_dev", "bash", "-c", eval_shell]
     if log_f:
@@ -651,7 +657,7 @@ def check_worker_dataset_present(w_cfg: Dict[str, Any], job: Dict[str, Any], set
         dataset = job.get("dataset", "")
         if not dataset:
             return True
-        cmd = f"(test -f '{remote_zarr_dir}/{dataset}/.sync_complete' || test -d '{remote_zarr_dir}/{dataset}/state')"
+        cmd = f"test -f '{remote_zarr_dir}/{dataset}/.sync_complete'"
         res = subprocess.run(
             ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", target, cmd],
             capture_output=True,
@@ -699,29 +705,26 @@ def preflight_sync_ssh(w_name: str, w_cfg: Dict[str, Any], job: Dict[str, Any], 
         stderr=log_f,
     )
     subprocess.run(
-        [
-            "rsync", "-az",
+        _rsync_cmd(
             f"{local_code.parent}/scripts/",
             f"{target}:{w_cfg['code_dir']}/scripts/",
-        ],
+        ),
         stdout=log_f,
         stderr=log_f,
     )
     subprocess.run(
-        [
-            "rsync", "-az",
+        _rsync_cmd(
             f"{local_code}/scripts/",
             f"{target}:{remote_code}/scripts/",
-        ],
+        ),
         stdout=log_f,
         stderr=log_f,
     )
     res = subprocess.run(
-        [
-            "rsync", "-az",
+        _rsync_cmd(
             f"{local_code}/maniflow/",
             f"{target}:{remote_code}/maniflow/",
-        ],
+        ),
         stdout=log_f,
         stderr=log_f,
     )
@@ -739,7 +742,7 @@ def preflight_sync_ssh(w_name: str, w_cfg: Dict[str, Any], job: Dict[str, Any], 
             log_f.flush()
             return False
         subprocess.run(
-            ["rsync", "-az", f"{local_split}", f"{target}:{remote_zarr_dir}/"],
+            _rsync_cmd(f"{local_split}", f"{target}:{remote_zarr_dir}/"),
             stdout=log_f,
             stderr=log_f,
         )
@@ -763,14 +766,13 @@ def preflight_sync_ssh(w_name: str, w_cfg: Dict[str, Any], job: Dict[str, Any], 
                     log_f.write(f"[{now_str()}] [PREFLIGHT:{w_name}] Progress store '{s_name}' ({bname}) missing on {target}. Syncing via rsync...\n")
                     log_f.flush()
                     res_z = subprocess.run(
-                        [
-                            "rsync", "-az",
+                        _rsync_cmd(
                             "--exclude=front_rgb",
                             "--exclude=wrist_rgb",
                             "--exclude=point_cloud",
                             f"{local_s_zarr}",
                             f"{target}:{remote_zarr_dir}/",
-                        ],
+                        ),
                         stdout=log_f,
                         stderr=log_f,
                     )
@@ -791,7 +793,7 @@ def preflight_sync_ssh(w_name: str, w_cfg: Dict[str, Any], job: Dict[str, Any], 
         local_zarr = Path(settings["local_zarr_dir"]) / job["dataset"]
         remote_zarr = f"{remote_zarr_dir}/{job['dataset']}"
         chk = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", target, f"test -d '{remote_zarr}/state'"],
+            ["ssh", "-o", "BatchMode=yes", target, f"test -f '{remote_zarr}/.sync_complete'"],
             capture_output=True,
         )
         if chk.returncode != 0:
@@ -803,7 +805,7 @@ def preflight_sync_ssh(w_name: str, w_cfg: Dict[str, Any], job: Dict[str, Any], 
             log_f.flush()
             subprocess.run(["ssh", "-o", "BatchMode=yes", target, f"mkdir -p '{remote_zarr_dir}'"], stdout=log_f, stderr=log_f)
             res_z = subprocess.run(
-                ["rsync", "-az", f"{local_zarr}", f"{target}:{remote_zarr_dir}/"],
+                _rsync_cmd(f"{local_zarr}", f"{target}:{remote_zarr_dir}/"),
                 stdout=log_f,
                 stderr=log_f,
             )
@@ -832,7 +834,7 @@ def postflight_sync_ssh(w_name: str, w_cfg: Dict[str, Any], job: Dict[str, Any],
     log_f.flush()
 
     res = subprocess.run(
-        ["rsync", "-az", f"{target}:{remote_run_dir}/", f"{local_run_dir}/"],
+        _rsync_cmd(f"{target}:{remote_run_dir}/", f"{local_run_dir}/"),
         stdout=log_f,
         stderr=log_f,
     )
@@ -996,7 +998,7 @@ def handle_worker_reconnected(
                 local_run_dir.mkdir(parents=True, exist_ok=True)
                 print(f"[{now_str()}] [RECONNECT-SYNC] Syncing remote checkpoints from '{w_name}' to {local_run_dir}...")
                 subprocess.run(
-                    ["rsync", "-az", f"{target}:{remote_dir}/", f"{local_run_dir}/"],
+                    _rsync_cmd(f"{target}:{remote_dir}/", f"{local_run_dir}/"),
                     capture_output=True,
                 )
                 if settings.get("auto_eval_after_training", True):
@@ -1333,6 +1335,7 @@ def cmd_run(args: argparse.Namespace) -> None:
 
     # Map worker_name -> (job_id, Popen, log_file_handle, log_path)
     active: Dict[str, Tuple[str, subprocess.Popen, Any, Path]] = {}
+    readopted_jobs: set = set()
 
     # Recover any orphaned 'running' jobs from managed workers back to 'pending'
     recovered = 0
@@ -1354,6 +1357,7 @@ def cmd_run(args: argparse.Namespace) -> None:
                     log_f = open(log_p, "a", encoding="utf-8")
                     attach_proc = subprocess.Popen(["docker", "exec", w_cfg["target"], "bash", "-c", f"while pgrep -f '[p]ython.*{j['id']}' >/dev/null 2>&1; do sleep 3; done"], stdout=log_f, stderr=log_f)
                     active[w_name] = (j["id"], attach_proc, log_f, log_p)
+                    readopted_jobs.add((w_name, j["id"]))
                     continue
             elif w_cfg.get("type") == "ssh":
                 res = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", w_cfg["target"], f"pgrep -f 'python.*{j['id']}'"], capture_output=True)
@@ -1361,8 +1365,9 @@ def cmd_run(args: argparse.Namespace) -> None:
                     print(f"[{now_str()}] Job {j['id']} is actively running on remote {w_cfg['target']}. Monitoring...")
                     log_p = Path(j.get("log_file", log_dir / f"{j['id']}.log"))
                     log_f = open(log_p, "a", encoding="utf-8")
-                    attach_proc = subprocess.Popen(["ssh", "-o", "BatchMode=yes", w_cfg["target"], f"while pgrep -f '[p]ython.*{j['id']}' >/dev/null 2>&1; do sleep 3; done"], stdout=log_f, stderr=log_f)
+                    attach_proc = subprocess.Popen(["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=30", w_cfg["target"], f"while pgrep -f '[p]ython.*{j['id']}' >/dev/null 2>&1; do sleep 3; done"], stdout=log_f, stderr=log_f)
                     active[w_name] = (j["id"], attach_proc, log_f, log_p)
+                    readopted_jobs.add((w_name, j["id"]))
                     continue
             j["status"] = "pending"
             recovered += 1
@@ -1406,6 +1411,29 @@ def cmd_run(args: argparse.Namespace) -> None:
                     w_cfg = workers.get(w_name, {})
                     job_obj = next((j for j in jobs if j["id"] == job_id), None)
                     ok = (ret == 0)
+
+                    # Re-adopted jobs exit via `while pgrep ...` (always code 0), so verify the
+                    # log tail has no fatal crash before treating exit 0 as COMPLETED.
+                    if (w_name, job_id) in readopted_jobs:
+                        readopted_jobs.discard((w_name, job_id))
+                        if ok and log_path and log_path.exists():
+                            try:
+                                with open(log_path, "rb") as lf_chk:
+                                    lf_chk.seek(max(0, lf_chk.seek(0, os.SEEK_END) - 8192), os.SEEK_SET)
+                                    tail_txt = lf_chk.read().decode("utf-8", errors="ignore")
+                                crash_markers = (
+                                    "Traceback (most recent call last):",
+                                    "CUDA out of memory",
+                                    "InstantiationException:",
+                                    "RuntimeError:",
+                                    "Killed",
+                                )
+                                if any(m in tail_txt for m in crash_markers):
+                                    ok = False
+                                    ret = 1
+                                    print(f"[{now_str()}] [RE-ADOPT] Detected crash in log tail for {job_id}; marking FAILED.")
+                            except Exception:
+                                pass
 
                     # Check if failure was due to worker disconnection / SSH drop
                     disconnected = False

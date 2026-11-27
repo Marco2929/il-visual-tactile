@@ -48,6 +48,7 @@ WEB_DIST = THIS_DIR / "web" / "dist"
 CHECKPOINTS_YAML = THIS_DIR / "checkpoints.yaml"
 
 MODELS_ROOT = REPO_ROOT / "data" / "training" / "models"
+ARCHIVED_MODELS_JSON = MODELS_ROOT / ".archived_models.json"
 ROLLOUT_TOOLS_DIR = REPO_ROOT / "data" / "rollouts" / "tools"
 ROLLOUTS_RUNS_ROOT = REPO_ROOT / "data" / "rollouts" / "runs"
 
@@ -291,6 +292,7 @@ def scan_models_catalog() -> Dict[str, Any]:
     scan_roots: List[Tuple[str, pathlib.Path, bool]] = [
         ("baselines", MODELS_ROOT / "baselines", True),
         ("ablation", MODELS_ROOT / "ablation", True),
+        ("clearml", MODELS_ROOT / "clearml", True),
         ("models", MODELS_ROOT, False),
     ]
     for group_name, root, recursive in scan_roots:
@@ -302,7 +304,7 @@ def scan_models_catalog() -> Dict[str, Any]:
             ckpt_dirs = sorted(
                 d / "checkpoints"
                 for d in root.iterdir()
-                if d.is_dir() and d.name not in ("baselines", "ablation", "progress_heads") and (d / "checkpoints").is_dir()
+                if d.is_dir() and d.name not in ("baselines", "ablation", "clearml", "progress_heads") and (d / "checkpoints").is_dir()
             )
         for ckpt_dir in ckpt_dirs:
             if not ckpt_dir.is_dir():
@@ -1112,6 +1114,138 @@ def scan_behavior_graphs_status(check_viewer_health: bool = False) -> Dict[str, 
     }
 
 
+_KINEMATICS_CACHE: Dict[str, Tuple[float, Any]] = {}
+
+
+def _median_opt(vals: List[float]) -> Optional[float]:
+    if not vals:
+        return None
+    s = sorted(vals)
+    n = len(s)
+    return float(s[n // 2]) if (n % 2 == 1) else float(0.5 * (s[n // 2 - 1] + s[n // 2]))
+
+
+def _descent_band_stats(ts: List[float], zs: List[float]) -> Tuple[Optional[float], Optional[float]]:
+    """Height-banded descent speed (mm/s) & time (s) across middle 70% of Z descent.
+
+    Stop-time independent: uses strictly the crossing from (z0 - 15% drop) down to
+    (z_min + 15% drop) prior to the lowest Z point.
+    """
+    if len(zs) < 8 or len(ts) != len(zs):
+        return None, None
+    i_min = min(range(len(zs)), key=lambda i: zs[i])
+    if i_min < 4:
+        return None, None
+    z0, zmin = float(zs[0]), float(zs[i_min])
+    drop = z0 - zmin
+    if drop < 30.0:
+        return None, None
+    z_hi = z0 - 0.15 * drop
+    z_lo = zmin + 0.15 * drop
+    i_hi = next((i for i in range(i_min + 1) if zs[i] <= z_hi), None)
+    i_lo = next((i for i in range(i_min + 1) if zs[i] <= z_lo), None)
+    if i_hi is None or i_lo is None or i_lo <= i_hi:
+        return None, None
+    dt = float(ts[i_lo] - ts[i_hi])
+    if dt <= 0.05:
+        return None, None
+    vz = (float(zs[i_hi]) - float(zs[i_lo])) / dt
+    return round(vz, 1), round(dt, 2)
+
+
+def _sawtooth_dip_pct(ts: List[float], vs: List[float], chunk_ts: List[float]) -> Optional[float]:
+    """Median % speed dip right after chunk boundaries vs. mid-chunk speed on moving segments."""
+    if not chunk_ts or len(ts) < 10 or len(ts) != len(vs):
+        return None
+    dips: List[float] = []
+    t_end = float(ts[-1])
+    for k, ct in enumerate(chunk_ts):
+        ct_next = float(chunk_ts[k + 1]) if (k + 1 < len(chunk_ts)) else t_end
+        if ct_next - ct < 0.30:
+            continue
+        v_seam = [float(vs[i]) for i in range(len(ts)) if ct <= ts[i] <= ct + 0.20]
+        v_mid = [float(vs[i]) for i in range(len(ts)) if ct + 0.22 <= ts[i] <= ct_next - 0.05]
+        if v_seam and v_mid:
+            vm = _median_opt(v_mid)
+            if vm is not None and vm > 25.0:
+                dips.append((vm - min(v_seam)) / vm * 100.0)
+    m = _median_opt(dips)
+    return round(m, 1) if m is not None else None
+
+
+def _compute_trace_kinematics(traces_path: pathlib.Path) -> Dict[str, Dict[str, Optional[float]]]:
+    if not traces_path.is_file():
+        return {}
+    key = f"tr:{traces_path}"
+    mtime = traces_path.stat().st_mtime
+    cached = _KINEMATICS_CACHE.get(key)
+    if cached and cached[0] == mtime:
+        return cached[1]
+    out: Dict[str, Dict[str, Optional[float]]] = {}
+    try:
+        doc = json.loads(traces_path.read_text(encoding="utf-8"))
+        for mode in ("closed_loop", "open_loop"):
+            vzs, dts, vzds, dips = [], [], [], []
+            for ep in doc.get("episodes") or []:
+                tr = ep.get(mode) or {}
+                ts = tr.get("t_s") or []
+                ze = tr.get("z_exec_mm") or []
+                zd = tr.get("z_demo_mm") or []
+                ve = tr.get("v_exec_mms") or []
+                cts = tr.get("chunk_t_s") or []
+                vz_e, dt_e = _descent_band_stats(ts, ze)
+                vz_d, _ = _descent_band_stats(ts, zd)
+                dip = _sawtooth_dip_pct(ts, ve, cts)
+                if vz_e is not None:
+                    vzs.append(vz_e)
+                if dt_e is not None:
+                    dts.append(dt_e)
+                if vz_d is not None:
+                    vzds.append(vz_d)
+                if dip is not None:
+                    dips.append(dip)
+            vz_m = _median_opt(vzs)
+            vzd_m = _median_opt(vzds)
+            dt_m = _median_opt(dts)
+            dip_m = _median_opt(dips)
+            out[mode] = {
+                "descent_vz_mms": round(vz_m, 1) if vz_m is not None else None,
+                "descent_vz_demo_mms": round(vzd_m, 1) if vzd_m is not None else None,
+                "descent_vz_ratio": round(vz_m / vzd_m, 2) if (vz_m is not None and vzd_m and vzd_m > 1.0) else None,
+                "descent_time_s": round(dt_m, 2) if dt_m is not None else None,
+                "sawtooth_dip_pct": round(dip_m, 1) if dip_m is not None else None,
+            }
+    except Exception:
+        out = {}
+    _KINEMATICS_CACHE[key] = (mtime, out)
+    return out
+
+
+def _compute_real_descent_speed(tf_path: pathlib.Path) -> Tuple[Optional[float], Optional[float]]:
+    if not tf_path.is_file():
+        return None, None
+    key = f"rl:{tf_path}"
+    mtime = tf_path.stat().st_mtime
+    cached = _KINEMATICS_CACHE.get(key)
+    if cached and cached[0] == mtime:
+        return cached[1]
+    res: Tuple[Optional[float], Optional[float]] = (None, None)
+    try:
+        ts: List[float] = []
+        zs: List[float] = []
+        for line in tf_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            ts.append(float(row["t"]))
+            zs.append(float(row["pose"][2]) * 1000.0)
+        res = _descent_band_stats(ts, zs)
+    except Exception:
+        res = (None, None)
+    _KINEMATICS_CACHE[key] = (mtime, res)
+    return res
+
+
 def _aggregate_rollout_list(items: List[Dict[str, Any]]) -> Dict[str, Any]:
     n_total = len(items)
     n_success = 0
@@ -1151,6 +1285,10 @@ def _aggregate_rollout_list(items: List[Dict[str, Any]]) -> Dict[str, Any]:
         bk: (round(sum(vs) / len(vs), 2) if vs else None)
         for bk, vs in beh_vals.items()
     }
+    real_vzs = [float(x["descent_vz_mms"]) for x in items if isinstance(x.get("descent_vz_mms"), (int, float))]
+    real_dts = [float(x["descent_time_s"]) for x in items if isinstance(x.get("descent_time_s"), (int, float))]
+    desc_vz_med = _median_opt(real_vzs)
+    desc_dt_med = _median_opt(real_dts)
     return {
         "n_rollouts": n_total,
         "n_judged": n_judged,
@@ -1162,6 +1300,8 @@ def _aggregate_rollout_list(items: List[Dict[str, Any]]) -> Dict[str, Any]:
         "success_rate": success_rate,
         "failure_modes": failure_modes,
         "behavior_means": behavior_means,
+        "descent_vz_mms": round(desc_vz_med, 1) if desc_vz_med is not None else None,
+        "descent_time_s": round(desc_dt_med, 2) if desc_dt_med is not None else None,
         "groups": groups,
         "rollouts": sorted(items, key=lambda r: (r.get("timestamp") or "", r["group"], r["rollout_id"]), reverse=True)[:40],
     }
@@ -1201,6 +1341,7 @@ def scan_rollouts_by_model() -> Tuple[Dict[str, List[Dict[str, Any]]], Dict[str,
             ckpt_raw = str(meta.get("checkpoint") or outcome.get("checkpoint") or "").strip()
             ckpt_stem = ckpt_raw[:-5] if ckpt_raw.endswith(".ckpt") else ckpt_raw
             ep_match = _EPOCH_RE.search(ckpt_stem)
+            desc_vz, desc_dt = _compute_real_descent_speed(r_dir / "target_frame.jsonl")
             rec = {
                 "group": g_dir.name,
                 "rollout_id": r_dir.name,
@@ -1214,6 +1355,8 @@ def scan_rollouts_by_model() -> Tuple[Dict[str, List[Dict[str, Any]]], Dict[str,
                 "behavior": outcome.get("behavior") or {},
                 "comment": outcome.get("comment") or meta.get("notes") or "",
                 "duration_s": outcome.get("duration_s") or meta.get("duration_s"),
+                "descent_vz_mms": desc_vz,
+                "descent_time_s": desc_dt,
                 "timestamp": outcome.get("started_wall") or meta.get("started_wall") or "",
             }
             all_records.append(rec)
@@ -1225,10 +1368,42 @@ def scan_rollouts_by_model() -> Tuple[Dict[str, List[Dict[str, Any]]], Dict[str,
     return by_run_dir, by_run_name, all_records
 
 
+_ARCHIVE_LOCK = threading.Lock()
+
+
+def _load_archived_models() -> set:
+    if not ARCHIVED_MODELS_JSON.is_file():
+        return set()
+    try:
+        data = json.loads(ARCHIVED_MODELS_JSON.read_text())
+        items = data.get("archived", []) if isinstance(data, dict) else []
+        return {str(x) for x in items if x}
+    except Exception:
+        return set()
+
+
+def save_model_archive_state(run_dir: str, archived: bool) -> Dict[str, Any]:
+    run_host = to_host_path(run_dir)
+    if not is_safe_model_path(run_host):
+        return {"ok": False, "error": "Invalid model run_dir"}
+    with _ARCHIVE_LOCK:
+        cur = _load_archived_models()
+        if archived:
+            cur.add(run_dir)
+        else:
+            cur.discard(run_dir)
+        ARCHIVED_MODELS_JSON.parent.mkdir(parents=True, exist_ok=True)
+        tmp = ARCHIVED_MODELS_JSON.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({"archived": sorted(cur)}, indent=2) + "\n")
+        tmp.replace(ARCHIVED_MODELS_JSON)
+    return {"ok": True, "run_dir": run_dir, "archived": bool(archived), "n_archived": len(cur)}
+
+
 def scan_eval_overview() -> Dict[str, Any]:
     """Aggregate offline eval_summary.json + real hardware rollout outcomes across all runs."""
     catalog = scan_models_catalog()
     by_run_dir, by_run_name, _ = scan_rollouts_by_model()
+    archived_set = _load_archived_models()
 
     runs_out: List[Dict[str, Any]] = []
     for r in catalog["runs"]:
@@ -1240,6 +1415,13 @@ def scan_eval_overview() -> Dict[str, Any]:
                 eval_summary = json.loads(eval_p.read_text())
             except Exception:
                 eval_summary = None
+        if eval_summary is not None and (run_host / "eval_traces.json").is_file():
+            kin = _compute_trace_kinematics(run_host / "eval_traces.json")
+            dry = eval_summary.setdefault("dryrun", {})
+            for m_key in ("closed_loop", "open_loop"):
+                if m_key in dry and isinstance(dry[m_key], dict) and m_key in kin:
+                    for k_name, k_val in kin[m_key].items():
+                        dry[m_key].setdefault(k_name, k_val)
 
         seen_rl_keys: set = set()
         matched_rollouts: List[Dict[str, Any]] = []
@@ -1273,6 +1455,7 @@ def scan_eval_overview() -> Dict[str, Any]:
 
         runs_out.append({
             **r,
+            "archived": r["run_dir"] in archived_set,
             "has_eval": eval_summary is not None,
             "has_traces": (run_host / "eval_traces.json").is_file(),
             "has_report": (run_host / "eval_report.md").is_file(),
@@ -1288,9 +1471,12 @@ def scan_eval_overview() -> Dict[str, Any]:
         return (has_ev, has_rl, "" if not ts else "0", item["run_name"])
 
     runs_out.sort(key=_sort_key)
+    n_archived = sum(1 for x in runs_out if x["archived"])
     return {
         "runs": runs_out,
         "n_total": len(runs_out),
+        "n_active": len(runs_out) - n_archived,
+        "n_archived": n_archived,
         "n_evaluated": sum(1 for x in runs_out if x["has_eval"]),
         "n_with_real_rollouts": sum(1 for x in runs_out if x["real_rollouts"]),
     }
@@ -1753,9 +1939,9 @@ class WorkbenchApp:
         if self.procs["eval"].is_running():
             return {"ok": False, "error": "An offline evaluation is already running — stop it first or wait for completion."}
 
-        n_batches = max(4, min(200, int(body.get("n_batches", 24))))
-        ablate_batches = max(4, min(100, int(body.get("ablate_batches", 16))))
-        dryrun_episodes = max(0, min(10, int(body.get("dryrun_episodes", 3))))
+        n_batches = max(4, min(200, int(body.get("n_batches", 16))))
+        ablate_batches = max(4, min(100, int(body.get("ablate_batches", 12))))
+        dryrun_episodes = max(0, min(10, int(body.get("dryrun_episodes", 5))))
         ckpt = str(body.get("ckpt") or "").strip()
         skip_sweep = bool(body.get("skip_sweep", False))
         skip_dryrun = bool(body.get("skip_dryrun", False))
@@ -2191,6 +2377,13 @@ def make_handler(app: WorkbenchApp):
             if path == "/api/eval/stop":
                 st = app.procs["eval"].stop()
                 self._send_json(200, {"ok": True, "process": st})
+                return
+
+            if path == "/api/eval/archive":
+                run_dir = str(body.get("run_dir") or "")
+                archived = bool(body.get("archived", True))
+                res = save_model_archive_state(run_dir, archived)
+                self._send_json(200 if res.get("ok") else 400, res)
                 return
 
             if path == "/api/behavior_graphs/build":

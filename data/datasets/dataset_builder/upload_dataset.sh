@@ -61,9 +61,9 @@ if [[ -z "$SERVER" || "$SERVER" == "local" ]]; then
   rm -rf "$PARTIAL"
   mkdir -p "$PARTIAL"
 
-  rsync -rtv --partial --delete --no-perms --no-owner --no-group "$SRC/" "$PARTIAL/"
+  rsync -rtv --partial --delete --no-perms --no-owner --no-group --omit-dir-times "$SRC/" "$PARTIAL/"
 
-  DIFF="$(rsync -rnc --itemize-changes --no-perms --no-owner --no-group "$SRC/" "$PARTIAL/")"
+  DIFF="$(rsync -rnc --itemize-changes --no-perms --no-owner --no-group --no-times --omit-dir-times "$SRC/" "$PARTIAL/")"
   [[ -z "$DIFF" ]] || { echo "Prüfsumme weicht ab:" >&2; echo "$DIFF" >&2; exit 3; }
 
   if [[ -e "$ROOT/datasets/$NAME" ]]; then

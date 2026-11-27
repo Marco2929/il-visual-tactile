@@ -213,7 +213,7 @@ def _upload_local(
         shutil.rmtree(partial_dir, ignore_errors=True)
     partial_dir.mkdir(parents=True, exist_ok=True)
 
-    # CIFS-safe rsync (avoid chmod/chown failures on SMB mounts)
+    # CIFS-safe rsync (avoid chmod/chown/dir-mtime failures on SMB mounts)
     rsync_cmd = [
         "rsync",
         "-rtv",
@@ -222,6 +222,7 @@ def _upload_local(
         "--no-perms",
         "--no-owner",
         "--no-group",
+        "--omit-dir-times",
         f"{resolved_dir}/",
         f"{partial_dir}/",
     ]
@@ -231,7 +232,7 @@ def _upload_local(
         cprint(f"❌ rsync transfer failed (exit {sync_res.returncode})", "red")
         return False
 
-    # Checksum verification
+    # Checksum verification (ignore directory/file mtime rounding on CIFS)
     verify_cmd = [
         "rsync",
         "-rnc",
@@ -239,6 +240,8 @@ def _upload_local(
         "--no-perms",
         "--no-owner",
         "--no-group",
+        "--no-times",
+        "--omit-dir-times",
         f"{resolved_dir}/",
         f"{partial_dir}/",
     ]
