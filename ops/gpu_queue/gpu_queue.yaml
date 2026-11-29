@@ -81,101 +81,58 @@ workers:
     cleanup_remote_after_sync: true
 disconnected_workers: {}
 jobs:
-- id: 0033_rel_wrist_height_delta_to4_inv_ctrl_k20
-  alg: ablation/abl_rel_wrist_height_delta_to4
-  task: ablation/abl_rel_wrist_height_delta_to4
-  dataset: foil_lifting_box_inv_ctrl_k20.zarr
-  extra_args: policy.state_history=true
-  seed: 0
-  status: completed
-  worker: local_pc
-  started_at: '2026-11-27 16:36:40'
-  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261127_163640_0033_rel_wrist_height_delta_to4_inv_ctrl_k20_local_pc.log
-  finished_at: '2026-11-27 19:00:07'
-- id: 0041_ab_abs_hdelta_to4_pdrop08
-  alg: ablation/abl_abs_wrist_height_delta_to4
-  task: ablation/abl_abs_wrist_height_delta_to4
-  dataset: foil_lifting_box_inv_ctrl_k20.zarr
-  extra_args: policy.proprio_dropout_prob=0.8
-  seed: 0
-  status: completed
-  worker: monty3
-  started_at: '2026-11-27 16:36:42'
-  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261127_163641_0041_ab_abs_hdelta_to4_pdrop08_monty3.log
-  finished_at: '2026-11-27 18:58:33'
-- id: 0042_ab_abs_hdelta_to4_pdrop01
-  alg: ablation/abl_abs_wrist_height_delta_to4
-  task: ablation/abl_abs_wrist_height_delta_to4
-  dataset: foil_lifting_box_inv_ctrl_k20.zarr
-  extra_args: policy.proprio_dropout_prob=0.1
-  seed: 0
-  status: completed
-  worker: cell_pc
-  started_at: '2026-11-27 16:36:44'
-  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261127_163642_0042_ab_abs_hdelta_to4_pdrop01_cell_pc.log
-  finished_at: '2026-11-27 18:03:32'
-- id: 0043_ab_rel_hdelta_to4_noaug
-  alg: ablation/abl_rel_wrist_height_delta_to4
-  task: ablation/abl_rel_wrist_height_delta_to4
-  dataset: foil_lifting_box_inv_ctrl_k20.zarr
-  extra_args: policy.state_history=true policy.wrist_encoder_cfg.color_jitter=null
-    policy.wrist_encoder_cfg.random_crop_ratio=null
-  seed: 0
-  status: completed
-  worker: local_pc
-  started_at: '2026-11-27 19:11:57'
-  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261127_191157_0043_ab_rel_hdelta_to4_noaug_local_pc.log
-  finished_at: '2026-11-27 21:03:27'
-- id: 0034_abs_wrist_height_delta_to4_inv_ctrl_k20
-  alg: ablation/abl_abs_wrist_height_delta_to4
-  task: ablation/abl_abs_wrist_height_delta_to4
-  dataset: foil_lifting_box_inv_ctrl_k20.zarr
-  extra_args: ''
-  seed: 0
-  status: completed
-  worker: cell_pc
-  started_at: '2026-11-27 14:41:21'
-  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261127_144013_0034_abs_wrist_height_delta_to4_inv_ctrl_k20_cell_pc.log
-  finished_at: '2026-11-27 15:58:40'
 - id: 0035_rel_wrist_pc_to4_inv_ctrl_k20
   alg: ablation/abl_rel_wrist_pc
   task: ablation/abl_rel_wrist_pc
   dataset: foil_lifting_box_inv_ctrl_k20.zarr
   extra_args: n_obs_steps=4 policy.state_history=true dataloader.batch_size=64
   seed: 0
-  status: paused
+  status: completed
+  worker: local_pc
+  started_at: '2026-11-27 22:36:40'
+  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261127_223640_0035_rel_wrist_pc_to4_inv_ctrl_k20_local_pc.log
+  finished_at: '2026-11-28 02:54:42'
 - id: 0036_abs_wrist_pc_to4_inv_ctrl_k20
   alg: ablation/abl_abs_wrist_pc
   task: ablation/abl_abs_wrist_pc
   dataset: foil_lifting_box_inv_ctrl_k20.zarr
-  extra_args: n_obs_steps=4 dataloader.batch_size=64
+  extra_args: n_obs_steps=4 dataloader.batch_size=64 policy.proprio_dropout_prob=0.0
   seed: 0
-  status: paused
+  status: completed
+  worker: cell_pc
+  started_at: '2026-11-28 02:46:37'
+  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261128_024636_0036_abs_wrist_pc_to4_inv_ctrl_k20_cell_pc.log
+  finished_at: '2026-11-28 05:12:44'
 - id: 0037_rel_wrist_front_to4_inv_ctrl_k20
   alg: ablation/abl_rel_wrist_front
   task: ablation/abl_rel_wrist_front
   dataset: foil_lifting_box_inv_ctrl_k20.zarr
   extra_args: n_obs_steps=4 policy.state_history=true dataloader.batch_size=64
   seed: 0
-  status: paused
+  status: completed
+  worker: monty3
+  started_at: '2026-11-27 22:36:41'
+  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261127_223640_0037_rel_wrist_front_to4_inv_ctrl_k20_monty3.log
+  finished_at: '2026-11-28 03:28:06'
 - id: 0038_abs_wrist_front_to4_inv_ctrl_k20
   alg: ablation/abl_abs_wrist_front
   task: ablation/abl_abs_wrist_front
   dataset: foil_lifting_box_inv_ctrl_k20.zarr
-  extra_args: n_obs_steps=4 dataloader.batch_size=64
+  extra_args: n_obs_steps=4 dataloader.batch_size=64 policy.proprio_dropout_prob=0.0
   seed: 0
-  status: paused
-- id: 0039_rel_wrist_only_to4_inv_ctrl_k20
-  alg: ablation/abl_rel_wrist
-  task: ablation/abl_rel_wrist
-  dataset: foil_lifting_box_inv_ctrl_k20.zarr
-  extra_args: n_obs_steps=4 policy.state_history=true
-  seed: 0
-  status: paused
+  status: completed
+  worker: local_pc
+  started_at: '2026-11-28 02:54:42'
+  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261128_025442_0038_abs_wrist_front_to4_inv_ctrl_k20_local_pc.log
+  finished_at: '2026-11-28 07:46:27'
 - id: 0040_abs_wrist_only_to4_inv_ctrl_k20
   alg: ablation/abl_abs_wrist
   task: ablation/abl_abs_wrist
   dataset: foil_lifting_box_inv_ctrl_k20.zarr
-  extra_args: n_obs_steps=4
+  extra_args: n_obs_steps=4 policy.proprio_dropout_prob=0.0
   seed: 0
-  status: paused
+  status: completed
+  worker: monty3
+  started_at: '2026-11-28 03:28:08'
+  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261128_032806_0040_abs_wrist_only_to4_inv_ctrl_k20_monty3.log
+  finished_at: '2026-11-28 05:50:51'

@@ -332,3 +332,92 @@ jobs:
   started_at: '2026-11-27 09:35:49'
   log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261127_093549_0032_abs_wrist_pc_inv_ctrl_k20_local_pc.log
   finished_at: '2026-11-27 13:34:04'
+- id: 0034_abs_wrist_height_delta_to4_inv_ctrl_k20
+  alg: ablation/abl_abs_wrist_height_delta_to4
+  task: ablation/abl_abs_wrist_height_delta_to4
+  dataset: foil_lifting_box_inv_ctrl_k20.zarr
+  extra_args: ''
+  seed: 0
+  status: completed
+  worker: cell_pc
+  started_at: '2026-11-27 14:41:21'
+  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261127_144013_0034_abs_wrist_height_delta_to4_inv_ctrl_k20_cell_pc.log
+  finished_at: '2026-11-27 15:58:40'
+- id: 0042_ab_abs_hdelta_to4_pdrop01
+  alg: ablation/abl_abs_wrist_height_delta_to4
+  task: ablation/abl_abs_wrist_height_delta_to4
+  dataset: foil_lifting_box_inv_ctrl_k20.zarr
+  extra_args: policy.proprio_dropout_prob=0.1
+  seed: 0
+  status: completed
+  worker: cell_pc
+  started_at: '2026-11-27 16:36:44'
+  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261127_163642_0042_ab_abs_hdelta_to4_pdrop01_cell_pc.log
+  finished_at: '2026-11-27 18:03:32'
+- id: 0041_ab_abs_hdelta_to4_pdrop08
+  alg: ablation/abl_abs_wrist_height_delta_to4
+  task: ablation/abl_abs_wrist_height_delta_to4
+  dataset: foil_lifting_box_inv_ctrl_k20.zarr
+  extra_args: policy.proprio_dropout_prob=0.8
+  seed: 0
+  status: completed
+  worker: monty3
+  started_at: '2026-11-27 16:36:42'
+  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261127_163641_0041_ab_abs_hdelta_to4_pdrop08_monty3.log
+  finished_at: '2026-11-27 18:58:33'
+- id: 0033_rel_wrist_height_delta_to4_inv_ctrl_k20
+  alg: ablation/abl_rel_wrist_height_delta_to4
+  task: ablation/abl_rel_wrist_height_delta_to4
+  dataset: foil_lifting_box_inv_ctrl_k20.zarr
+  extra_args: policy.state_history=true
+  seed: 0
+  status: completed
+  worker: local_pc
+  started_at: '2026-11-27 16:36:40'
+  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261127_163640_0033_rel_wrist_height_delta_to4_inv_ctrl_k20_local_pc.log
+  finished_at: '2026-11-27 19:00:07'
+- id: 0043_ab_rel_hdelta_to4_noaug
+  alg: ablation/abl_rel_wrist_height_delta_to4
+  task: ablation/abl_rel_wrist_height_delta_to4
+  dataset: foil_lifting_box_inv_ctrl_k20.zarr
+  extra_args: policy.state_history=true policy.wrist_encoder_cfg.color_jitter=null
+    policy.wrist_encoder_cfg.random_crop_ratio=null
+  seed: 0
+  status: completed
+  worker: local_pc
+  started_at: '2026-11-27 19:11:57'
+  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261127_191157_0043_ab_rel_hdelta_to4_noaug_local_pc.log
+  finished_at: '2026-11-27 21:03:27'
+- id: 0044_ab_abs_hdelta_to4_pdrop00_kitty
+  alg: ablation/abl_abs_wrist_height_delta_to4
+  task: ablation/abl_abs_wrist_height_delta_to4
+  dataset: foil_lifting_box_inv_ctrl_k20.zarr
+  extra_args: policy.proprio_dropout_prob=0.0
+  seed: 0
+  status: completed
+  worker: cell_pc
+  started_at: '2026-11-27 22:24:01'
+  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261127_222359_0044_ab_abs_hdelta_to4_pdrop00_kitty_cell_pc.log
+  finished_at: '2026-11-27 23:51:27'
+- id: 0039_rel_wrist_only_to4_inv_ctrl_k20
+  alg: ablation/abl_rel_wrist
+  task: ablation/abl_rel_wrist
+  dataset: foil_lifting_box_inv_ctrl_k20.zarr
+  extra_args: n_obs_steps=4 policy.state_history=true
+  seed: 0
+  status: completed
+  worker: cell_pc
+  started_at: '2026-11-27 23:51:28'
+  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261127_235127_0039_rel_wrist_only_to4_inv_ctrl_k20_cell_pc.log
+  finished_at: '2026-11-28 01:18:46'
+- id: 0045_ab_abs_hdelta_to4_statedrop0
+  alg: ablation/abl_abs_wrist_height_delta_to4
+  task: ablation/abl_abs_wrist_height_delta_to4
+  dataset: foil_lifting_box_inv_ctrl_k20.zarr
+  extra_args: policy.proprio_dropout_prob=0.0
+  seed: 0
+  status: completed
+  worker: cell_pc
+  started_at: '2026-11-28 01:18:48'
+  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261128_011847_0045_ab_abs_hdelta_to4_statedrop0_cell_pc.log
+  finished_at: '2026-11-28 02:46:05'
