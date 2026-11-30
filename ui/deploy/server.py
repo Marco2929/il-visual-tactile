@@ -290,10 +290,10 @@ def scan_models_catalog() -> Dict[str, Any]:
     discovered_runs: List[Dict[str, Any]] = []
     seen_run_dirs: set = set()
     scan_roots: List[Tuple[str, pathlib.Path, bool]] = [
-        ("baselines", MODELS_ROOT / "baselines", True),
-        ("ablation", MODELS_ROOT / "ablation", True),
         ("clearml", MODELS_ROOT / "clearml", True),
+        ("ablation", MODELS_ROOT / "ablation", True),
         ("models", MODELS_ROOT, False),
+        ("baselines", MODELS_ROOT / "baselines", True),
     ]
     for group_name, root, recursive in scan_roots:
         if not root.is_dir():
@@ -372,6 +372,76 @@ def scan_models_catalog() -> Dict[str, Any]:
                 "checkpoints": ckpt_items,
                 "eval": eval_info,
             })
+
+    # Auto-generate Deploy presets for every non-archived evaluated run not already pinned in checkpoints.yaml
+    pinned_run_dirs = {c["run_dir"] for c in curated}
+    archived_set = _load_archived_models()
+    auto_presets: List[Tuple[int, str, Dict[str, Any]]] = []
+    _gate_rank = {"PASS": 0, "WARN": 1, "FAIL": 2}
+    for r in discovered_runs:
+        r_dir = r["run_dir"]
+        if r_dir in pinned_run_dirs or r_dir in archived_set:
+            continue
+        ev = r.get("eval") or {}
+        best_ckpt_raw = ev.get("best_ckpt")
+        if best_ckpt_raw:
+            ckpt_stem = pathlib.Path(str(best_ckpt_raw)).stem
+        elif r["group"] == "clearml" and r["checkpoints"]:
+            ckpt_stem = r["checkpoints"][0]["stem"]
+        else:
+            continue
+        run_host = to_host_path(r_dir)
+        if not (run_host / "checkpoints" / f"{ckpt_stem}.ckpt").is_file():
+            if r["checkpoints"]:
+                ckpt_stem = r["checkpoints"][0]["stem"]
+            else:
+                continue
+        gate_st = str((ev.get("gate") or {}).get("status") or "EVAL")
+        best_ep = ev.get("best_epoch")
+        ep_tag = f" (Ep {best_ep})" if best_ep is not None else ""
+        src_tag = "ClearML" if r["group"] == "clearml" else "Auto"
+        desc_parts: List[str] = [f"Input: {r['modalities']}"]
+        if ev.get("best_pos_mae_mm") is not None:
+            desc_parts.append(f"Pos {float(ev['best_pos_mae_mm']):.1f} mm")
+        if ev.get("best_z_mae_mm") is not None:
+            desc_parts.append(f"Z {float(ev['best_z_mae_mm']):.1f} mm")
+        cl = ev.get("dryrun_closed") or {}
+        if cl.get("z_min_err_p50_mm") is not None and cl.get("z_min_err_min_mm") is not None:
+            desc_parts.append(
+                f"Z_CL {float(cl['z_min_err_p50_mm']):+.1f}/{float(cl['z_min_err_min_mm']):+.1f} mm"
+            )
+        lat = ev.get("latency") or {}
+        if lat.get("infer_p50_ms") is not None:
+            desc_parts.append(f"{float(lat['infer_p50_ms']):.0f} ms")
+        reasons = (ev.get("gate") or {}).get("reasons") or []
+        if reasons and gate_st != "PASS":
+            desc_parts.append(str(reasons[0]))
+        clean_label = re.sub(r"[^a-zA-Z0-9_.-]+", "_", r["run_name"])[:48]
+        if best_ep is not None:
+            clean_label = f"{clean_label}_e{best_ep}"
+        preset = {
+            "id": f"auto:{r['run_name']}:{ckpt_stem}",
+            "name": f"[{src_tag} · {gate_st}] {r['display_name']}{ep_tag}",
+            "mode": r["suggested_mode"],
+            "run_dir": r_dir,
+            "ckpt_file": ckpt_stem,
+            "default_label": clean_label,
+            "inference_steps": 10,
+            "use_progress": True,
+            "progress_head": str(defaults.get("progress_head", "prg_0008_mt_sqrt_inv")),
+            "description": " | ".join(desc_parts),
+            "exists": True,
+            "auto": True,
+        }
+        eval_ts = str(ev.get("evaluated_at") or "")
+        auto_presets.append((_gate_rank.get(gate_st, 3), eval_ts, preset))
+
+    auto_presets.sort(key=lambda t: t[1], reverse=True)
+    auto_presets.sort(key=lambda t: t[0])
+
+    pinned_active = [c for c in curated if c["name"].startswith("[Aktiv")]
+    pinned_other = [c for c in curated if not c["name"].startswith("[Aktiv")]
+    curated = pinned_active + [t[2] for t in auto_presets] + pinned_other
 
     # Progress Heads
     progress_heads: List[Dict[str, Any]] = []

@@ -122,5 +122,19 @@ flowchart TD
   - Ausführlicher Bericht: [`investigations/progress_head_ablation/progress_head_ablation_and_outcome_analysis.md`](file:///home/mm/dev/il-visual-tactile/data/rollouts/analysis/investigations/progress_head_ablation/progress_head_ablation_and_outcome_analysis.md).
   - Rerun-Visualisierung: `rerun data/outputs/rerun/test_demos_progress_ablation.rrd`.
 
+---
+
+### Experiment 7: 2 × 4 Modalitäts-Ablation auf Inverse-Controller-Daten (`inv_ctrl_k20`, $T_o = 4$)
+
+* **Hypothese:**
+  Auf den neu rekonstruierten Inverse-Controller-Daten (`foil_lifting_box_inv_ctrl_k20.zarr`, $k_{\text{trans}} = 2.0$, $k_{\text{rot}} = 0.70$) soll systematisch geprüft werden, ob `Wrist + Δz` bei $T_o = 4$ mit aktiver Wrist-Augmentation (`ColorJitter + RandomCrop`), `time_emb` und bereinigtem `state_mlp_dropout = 0.0` / `pdrop = 0.0` sowohl im relativen (`REL`) als auch im absoluten (`ABS`) Action-Space die PointCloud-, Front-RGB- und Wrist-only-Varianten in Genauigkeit und Closed-Loop-Z-Sicherheit schlägt.
+* **Läufe (80 Epochen, Seed 0, `inv_ctrl_k20.zarr`, $T_o = 4$):**
+  - `REL`: `#0033` (Wrist + $\Delta z$), `#0035` (Wrist + PC), `#0037` (Wrist + Front), `#0039` (Wrist only) — plus `#0043` (`REL` Wrist + $\Delta z$ ohne Wrist-Augmentation)
+  - `ABS`: `#0045` (Wrist + $\Delta z$), `#0036` (Wrist + PC), `#0038` (Wrist + Front), `#0040` (Wrist only) — plus ClearML-PoC `46a61db8`
+* **Kernergebnis:**
+  - **`Wrist + Δz` (`#0033` REL & `#0045` ABS)** ist in **beiden** Action-Spaces die einzige Modalität ohne Floor-Overshoot-`FAIL` ($Z_{\text{CL,min}} = -11{,}2\,\text{mm}$ bzw. $-12{,}4\,\text{mm}$) bei `~25–27 ms` Inferenzlatenz.
+* **Ergebnis-Dokumentation:**
+  Vollständige Tabellen, A/B-Befunde (`state_mlp_dropout = 0.3 → 0.0`, Augmentation) und ClearML-PoC-Verifikation in [`investigations/modality_ablation/ablation_2x4_inv_ctrl_k20.md`](file:///home/mm/dev/il-visual-tactile/data/rollouts/analysis/investigations/modality_ablation/ablation_2x4_inv_ctrl_k20.md).
+
 
 

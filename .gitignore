@@ -56,3 +56,7 @@ third_party/_archive/mimic-video/
 third_party/_archive/patch_policy/
 third_party/_archive/UniFlow/
 third_party/_archive/ManiFlow_Policy_Base/
+
+# Real2Sim MuJoCo Simulation & Viewer Outputs
+real2sim/
+real2sim_viewer.zip

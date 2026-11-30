@@ -1,8 +1,9 @@
 # Curated Checkpoints & Progress Heads for the Stage 3 & 4 Deployment Workbench.
-# Bereinigt am 2026-11-27 (nur noch existierende Checkpoints):
-#   1. Aktiv     — Inverse-Controller-Generation (foil_lifting_box_inv_ctrl_k20.zarr)
-#   2. Baselines — State+1-Baselines (foil_lifting_box.zarr) & Fehler-Referenzen (0015/0022)
-#   3. Alt       — Historische Rollout-Referenzen (foil_lifting_wrist_tesollo.zarr)
+# Aktualisiert am 2026-11-30:
+#   1. Aktiv     — Gepinnte Top-Kandidaten (inv_ctrl_k20, 2×4 Ablation + Baseline)
+#   2. Auto      — Neue evaluierte lokale & ClearML-Runs werden automatisch durch server.py ergänzt!
+#   3. Baselines — State+1-Baselines (foil_lifting_box.zarr) & Fehler-Referenzen (0015/0022)
+#   4. Alt       — Historische Rollout-Referenzen (foil_lifting_wrist_tesollo.zarr)
 #
 # Änderungen werden im Deploy-Tab sofort per "Reload YAML" übernommen.
 
@@ -12,10 +13,32 @@ defaults:
 
 checkpoints:
   # =========================================================================
-  # AKTIV — INVERSE-CONTROLLER-GENERATION (306 Ep., inv_ctrl_k20)
+  # AKTIV — TOP-KANDIDATEN (306 Ep., inv_ctrl_k20)
   # =========================================================================
+  - id: 0033_rel_wrist_hdelta_to4_inv_ctrl_k20
+    name: "[Aktiv · #1 REL] 0033 · Relativ · Wrist + ΔZ · To=4 (Ep 70)"
+    mode: deploy_relative
+    run_dir: /ros2_ws/data/training/models/ablation/abl_rel_wrist_height_delta_to4-ablation/abl_rel_wrist_height_delta_to4-0033_rel_wrist_height_delta_to4_inv_ctrl_k20_seed0
+    ckpt_file: epoch=0070-val_action_mse=0.028093
+    default_label: 0033_rel_wrist_hdelta_to4_e70
+    inference_steps: 10
+    use_progress: true
+    progress_head: prg_0008_mt_sqrt_inv
+    description: "2×4 Ablation Sieger (REL) | Input: Wrist-RGB + ΔZ, To=4, Wrist-Aug | Pos 32.3 mm, Z 13.2 mm, Z_CL +5.6/-11.2 mm, 27 ms (WARN, 0 WS-Verletzungen)."
+
+  - id: 0045_abs_wrist_hdelta_to4_inv_ctrl_k20
+    name: "[Aktiv · #1 ABS] 0045 · Absolut · Wrist + ΔZ · To=4 (Ep 50)"
+    mode: deploy
+    run_dir: /ros2_ws/data/training/models/ablation/abl_abs_wrist_height_delta_to4-ablation/abl_abs_wrist_height_delta_to4-0045_ab_abs_hdelta_to4_statedrop0_seed0
+    ckpt_file: epoch=0050-val_action_mse=0.028359
+    default_label: 0045_abs_wrist_hdelta_to4_e50
+    inference_steps: 10
+    use_progress: true
+    progress_head: prg_0008_mt_sqrt_inv
+    description: "2×4 Ablation Sieger (ABS, state_mlp_dropout=0.0) | Input: Wrist-RGB + ΔZ, To=4, Wrist-Aug | Pos 34.5 mm, Z_CL +5.7/-12.4 mm, CV 0.245, 27 ms (WARN, 0 WS-Verletzungen)."
+
   - id: 0032_abs_wrist_pc_inv_ctrl_k20
-    name: "[Aktiv · #1] 0032 · Absolut · Wrist + Top-PC · Inv-Ctrl k=2.0 (Ep 70)"
+    name: "[Aktiv · PASS] 0032 · Absolut · Wrist + Top-PC · To=2 (Ep 70)"
     mode: deploy
     run_dir: /ros2_ws/data/training/models/foil_lifting_wrist_recorded_action-maniflow_multimodal_policy-0032_abs_wrist_pc_inv_ctrl_k20_seed0
     ckpt_file: epoch=0070-val_action_mse=0.034186
@@ -23,7 +46,18 @@ checkpoints:
     inference_steps: 10
     use_progress: true
     progress_head: prg_0008_mt_sqrt_inv
-    description: "Hand-PID: recorded | Input: Top-PC + Wrist-RGB, To=2 | Dataset: foil_lifting_box_inv_ctrl_k20.zarr (k_trans=2.0, k_rot=0.70, SavGol win=7) | Offline-Dry-Run: Z_err CL -3.3 mm, SeamJump 1.2 mm, 0 WS-Verletzungen."
+    description: "Inv-Ctrl Baseline (PASS) | Input: Top-PC + Wrist-RGB, To=2 | Pos 33.9 mm, Z_CL -3.3 mm, SeamJump 1.2 mm, 0 WS-Verletzungen."
+
+  - id: 0043_rel_wrist_hdelta_to4_noaug
+    name: "[Aktiv · A/B no-aug] 0043 · Relativ · Wrist + ΔZ · ohne Aug (Ep 70)"
+    mode: deploy_relative
+    run_dir: /ros2_ws/data/training/models/ablation/abl_rel_wrist_height_delta_to4-ablation/abl_rel_wrist_height_delta_to4-0043_ab_rel_hdelta_to4_noaug_seed0
+    ckpt_file: epoch=0070-val_action_mse=0.028115
+    default_label: 0043_rel_wrist_hdelta_to4_noaug_e70
+    inference_steps: 10
+    use_progress: true
+    progress_head: prg_0008_mt_sqrt_inv
+    description: "A/B-Vergleich gegen #0033 ohne Wrist-Augmentation | Niedrigster Pos-MAE (29.5 mm), aber Z_CL -15.6 mm (FAIL -> Aug schützt vor Boden-Overshoot)."
 
   # =========================================================================
   # BASELINES — STATE+1 (foil_lifting_box.zarr) & FEHLER-REFERENZEN (0015/0022)

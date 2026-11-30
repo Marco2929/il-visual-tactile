@@ -421,3 +421,58 @@ jobs:
   started_at: '2026-11-28 01:18:48'
   log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261128_011847_0045_ab_abs_hdelta_to4_statedrop0_cell_pc.log
   finished_at: '2026-11-28 02:46:05'
+- id: 0035_rel_wrist_pc_to4_inv_ctrl_k20
+  alg: ablation/abl_rel_wrist_pc
+  task: ablation/abl_rel_wrist_pc
+  dataset: foil_lifting_box_inv_ctrl_k20.zarr
+  extra_args: n_obs_steps=4 policy.state_history=true dataloader.batch_size=64
+  seed: 0
+  status: completed
+  worker: local_pc
+  started_at: '2026-11-27 22:36:40'
+  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261127_223640_0035_rel_wrist_pc_to4_inv_ctrl_k20_local_pc.log
+  finished_at: '2026-11-28 02:54:42'
+- id: 0037_rel_wrist_front_to4_inv_ctrl_k20
+  alg: ablation/abl_rel_wrist_front
+  task: ablation/abl_rel_wrist_front
+  dataset: foil_lifting_box_inv_ctrl_k20.zarr
+  extra_args: n_obs_steps=4 policy.state_history=true dataloader.batch_size=64
+  seed: 0
+  status: completed
+  worker: monty3
+  started_at: '2026-11-27 22:36:41'
+  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261127_223640_0037_rel_wrist_front_to4_inv_ctrl_k20_monty3.log
+  finished_at: '2026-11-28 03:28:06'
+- id: 0036_abs_wrist_pc_to4_inv_ctrl_k20
+  alg: ablation/abl_abs_wrist_pc
+  task: ablation/abl_abs_wrist_pc
+  dataset: foil_lifting_box_inv_ctrl_k20.zarr
+  extra_args: n_obs_steps=4 dataloader.batch_size=64 policy.proprio_dropout_prob=0.0
+  seed: 0
+  status: completed
+  worker: cell_pc
+  started_at: '2026-11-28 02:46:37'
+  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261128_024636_0036_abs_wrist_pc_to4_inv_ctrl_k20_cell_pc.log
+  finished_at: '2026-11-28 05:12:44'
+- id: 0040_abs_wrist_only_to4_inv_ctrl_k20
+  alg: ablation/abl_abs_wrist
+  task: ablation/abl_abs_wrist
+  dataset: foil_lifting_box_inv_ctrl_k20.zarr
+  extra_args: n_obs_steps=4 policy.proprio_dropout_prob=0.0
+  seed: 0
+  status: completed
+  worker: monty3
+  started_at: '2026-11-28 03:28:08'
+  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261128_032806_0040_abs_wrist_only_to4_inv_ctrl_k20_monty3.log
+  finished_at: '2026-11-28 05:50:51'
+- id: 0038_abs_wrist_front_to4_inv_ctrl_k20
+  alg: ablation/abl_abs_wrist_front
+  task: ablation/abl_abs_wrist_front
+  dataset: foil_lifting_box_inv_ctrl_k20.zarr
+  extra_args: n_obs_steps=4 dataloader.batch_size=64 policy.proprio_dropout_prob=0.0
+  seed: 0
+  status: completed
+  worker: local_pc
+  started_at: '2026-11-28 02:54:42'
+  log_file: /home/mm/dev/il-visual-tactile/data/training/logs/queue/20261128_025442_0038_abs_wrist_front_to4_inv_ctrl_k20_local_pc.log
+  finished_at: '2026-11-28 07:46:27'

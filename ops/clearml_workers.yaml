@@ -1,0 +1,71 @@
+# Zentrale Steuerung für alle ClearML GPU-Worker (Single Source of Truth).
+#
+# Änderungen an dieser Datei werden automatisch übernommen:
+#   - Sofort nach dem Speichern via systemd path unit (`prehensio-worker-sync.path`)
+#   - Zusätzlich alle 5 Minuten via Timer (`prehensio-worker-sync.timer`),
+#     damit offline gewesene PCs (z. B. Monty3 nach Reboot) automatisch nachgezogen werden.
+#   - Manuell: `python3 ops/sync_clearml_workers.py` (`--dry-run` / `--status`)
+#
+# Parameter pro Worker:
+#   enabled: true | false             # false = Timer pausieren (laufender Job läuft sauber fertig)
+#   queue: gpu_train                  # ClearML-Queue
+#   window: "always" | "18:00-05:00"  # Erlaubte Trainingszeit (lokale Zeit auf dem Worker)
+#   weekend_always: true | false      # Am Wochenende ganztägig erlauben
+#   min_free_mb: 10000                # Mindest-VRAM (MB), sonst wird kein Job gezogen
+#   max_util: 50                      # Max. GPU-Auslastung (%), sonst wird kein Job gezogen
+#   budget_sec: 600                   # Poll-Budget pro Gate-Aufruf in Sekunden
+
+scheduler: clearml  # clearml | legacy
+
+workers:
+  monty5:
+    label: "Monty5 (local)"
+    ssh_host: LOCAL
+    worker_dir: /mnt/data/clearml_worker
+    unit_base: prehensio-gate-local_pc-gpu0
+    enabled: true
+    queue: gpu_train
+    window: "always"
+    weekend_always: true
+    min_free_mb: 10000
+    max_util: 50
+    budget_sec: 600
+
+  kitty3:
+    label: "Kitty3 (Bosch / cell-pc)"
+    ssh_host: cell-pc
+    worker_dir: /home/adm-cell/clearml_worker
+    unit_base: prehensio-gate-cell_pc-gpu0
+    enabled: true
+    queue: gpu_train
+    window: "always"
+    weekend_always: true
+    min_free_mb: 12000
+    max_util: 25
+    budget_sec: 600
+
+  monty2:
+    label: "Monty2 (Chitsi / monty-server)"
+    ssh_host: monty-server
+    worker_dir: /home/monty2/clearml_worker
+    unit_base: prehensio-gate-monty2-gpu0
+    enabled: true
+    queue: gpu_train
+    window: "18:00-05:00"
+    weekend_always: true
+    min_free_mb: 10000
+    max_util: 50
+    budget_sec: 600
+
+  monty3:
+    label: "Monty3 (Gopal / monty3)"
+    ssh_host: monty3
+    worker_dir: /data/clearml_worker
+    unit_base: prehensio-gate-monty3-gpu0
+    enabled: true
+    queue: gpu_train
+    window: "18:00-05:00"
+    weekend_always: true
+    min_free_mb: 10000
+    max_util: 25
+    budget_sec: 600
