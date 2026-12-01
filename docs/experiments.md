@@ -136,5 +136,18 @@ flowchart TD
 * **Ergebnis-Dokumentation:**
   Vollständige Tabellen, A/B-Befunde (`state_mlp_dropout = 0.3 → 0.0`, Augmentation) und ClearML-PoC-Verifikation in [`investigations/modality_ablation/ablation_2x4_inv_ctrl_k20.md`](file:///home/mm/dev/il-visual-tactile/data/rollouts/analysis/investigations/modality_ablation/ablation_2x4_inv_ctrl_k20.md).
 
+---
+
+### Experiment 8: RTC-, Replanning- & Pose-Filter-Reaktivitäts-Ablation (`#0033` REL & `#0045` ABS)
+
+* **Hypothese:**
+  Durch häufigeres Replanning (`min_execution_horizon` `20 → 24/27/29`, `cooldown_epsilon` `2 → 1`) in Kombination mit proportional verkürztem/weicherem RTC (`rtc_execution_horizon` `18 → 10/6/4`, `max_guidance` `10 → 6/4/3`) sowie Pose-Filter-Variation (`5 Hz / 8 Hz / OFF`, bei unverändertem FZI-Controller und Hand-Filter) lassen sich Policy-Reaktivität und Closed-Loop-Z-Tracking verbessern, ohne Seam-Sprünge oder Instabilität auszulösen.
+* **Ergebnisse (Open-Loop, Closed-Loop FZI-Plant & `+25 mm` Step-Perturbation auf 5 ungesehenen Val-Episoden):**
+  - **`Mid-Reactive` (`min_eh=24, eps=2, rtc_eh=10, β=6.0`, `2.5 Hz`)** ist der klare Sweet-Spot für **beide** Policies (`Gate = PASS`): Bei **`#0045` ABS** steigt die Störungskorrektur von `7.2 mm` auf **`19.5 mm`** (`+170 %`, `0 mm` Floor-Overshoot); bei **`#0033` REL** sinkt das Closed-Loop Corner-Cutting von `+16.2 mm` auf **`+6.5 mm`** bei bestem `CV_act = 0.286`.
+  - **Asymmetrie `REL` vs. `ABS`:** Bei `REL` führt zu häufiges Replanning (`≥ 4 Hz`) mit schwachem RTC (`eh ≤ 6` oder `RTC=off`) zu Re-Anchoring-Drag (`pb = -4.9 mm`, `dZ_ex` fällt auf `3.7 mm`); `RTC=off` verschlechtert in beiden Action-Spaces Seam (`9–29 mm`) und Stabilität.
+  - **Pose-Filter:** `5.0 Hz` verschlechtert Reaktivität ohne Glätte-Gewinn; `8.0 Hz` bleibt sicherer Hardware-Default (`OFF` spart `~50 ms` und erhöht ABS-Korrektur auf `21.2 mm`).
+* **Ergebnis-Dokumentation:**
+  Vollständige Open-Loop-, Closed-Loop- und Perturbation-Tabellen in [`investigations/rtc_reactivity/rtc_reactivity_ablation_0033_0045.md`](file:///home/mm/dev/il-visual-tactile/data/rollouts/analysis/investigations/rtc_reactivity/rtc_reactivity_ablation_0033_0045.md).
+
 
 

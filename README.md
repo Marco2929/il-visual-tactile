@@ -573,3 +573,4 @@ The same build and viewer controls are also available directly inside the **Oper
 
 - **Experiment Overview & Roadmap:** [`docs/experiments.md`](docs/experiments.md) (covers Baseline, Multi-Modal Ablations, Progress Heads, Pre-Training, Hardware-Rollouts).
 - **Real-Robot Rollout Matrix & Evaluation Protocol:** [`docs/rollouts.md`](docs/rollouts.md) (hardware rollout tracking, protocol, metrics, and criteria).
+- **FlowDAgger (Latent-Space HG-DAgger Adaptation):** [`docs/flowdagger.md`](docs/flowdagger.md) (Action Inversion, offline adaptation on HG-DAgger episodes, comparison vs. weight-space HG-DAgger, and `ManiFlow` specifics).
