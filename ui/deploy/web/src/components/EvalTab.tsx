@@ -1147,27 +1147,34 @@ export const EvalTab: React.FC<Props> = ({ theme, initialRunDir, onUseInDeploy, 
   const [traces, setTraces] = useState<EvalTracesResponse['data'] | null>(null)
   const [tracesLoading, setTracesLoading] = useState(false)
 
+  const [showRawConfig, setShowRawConfig] = useState(false)
+  const [rawConfigText, setRawConfigText] = useState<string | null>(null)
+  const [rawConfigLoading, setRawConfigLoading] = useState(false)
+
   const [evalLogs, setEvalLogs] = useState<Array<{ id: number; t: number; line: string }>>([])
   const [showLogs, setShowLogs] = useState(false)
   const [startingEval, setStartingEval] = useState(false)
   const evalSeqRef = useRef(0)
   const prevRunningRef = useRef(false)
 
-  const loadOverview = useCallback(async () => {
-    try {
-      const res = await apiGet<EvalOverviewResponse>('/api/eval/overview')
-      setOverview(res)
-      setSelectedRunDir((prev) => {
-        if (prev && res.runs.some((r) => r.run_dir === prev)) return prev
-        const firstActive = res.runs.find((r) => !r.archived)
-        return firstActive?.run_dir ?? res.runs[0]?.run_dir ?? null
-      })
-    } catch (e) {
-      onToast((e as Error).message, true)
-    } finally {
-      setLoading(false)
-    }
-  }, [onToast])
+  const loadOverview = useCallback(
+    async (silent = false) => {
+      try {
+        const res = await apiGet<EvalOverviewResponse>('/api/eval/overview')
+        setOverview(res)
+        setSelectedRunDir((prev) => {
+          if (prev && res.runs.some((r) => r.run_dir === prev)) return prev
+          const firstActive = res.runs.find((r) => !r.archived)
+          return firstActive?.run_dir ?? res.runs[0]?.run_dir ?? null
+        })
+      } catch (e) {
+        if (!silent) onToast((e as Error).message, true)
+      } finally {
+        setLoading(false)
+      }
+    },
+    [onToast],
+  )
 
   useEffect(() => {
     loadOverview()
@@ -1215,6 +1222,33 @@ export const EvalTab: React.FC<Props> = ({ theme, initialRunDir, onUseInDeploy, 
     }
   }, [selectedRun?.run_dir, selectedRun?.has_traces, selectedRun?.eval_summary?.evaluated_at])
 
+  useEffect(() => {
+    setShowRawConfig(false)
+    setRawConfigText(null)
+  }, [selectedRun?.run_dir])
+
+  useEffect(() => {
+    let cancelled = false
+    if (!showRawConfig || !selectedRun || !selectedRun.has_config || rawConfigText !== null) return
+    setRawConfigLoading(true)
+    apiGet<{ ok: boolean; text?: string }>(`/api/eval/config?run_dir=${encodeURIComponent(selectedRun.run_dir)}`)
+      .then((res) => {
+        if (!cancelled) setRawConfigText(res.text ?? '')
+      })
+      .catch((e) => {
+        if (!cancelled) {
+          setRawConfigText(null)
+          onToast((e as Error).message, true)
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setRawConfigLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [showRawConfig, selectedRun, rawConfigText, onToast])
+
   const evalRunning = Boolean(overview?.eval_process?.running)
   useEffect(() => {
     let cancelled = false
@@ -1248,6 +1282,24 @@ export const EvalTab: React.FC<Props> = ({ theme, initialRunDir, onUseInDeploy, 
       window.clearInterval(id)
     }
   }, [evalRunning, showLogs, onToast])
+
+  // Continuously refresh evaluated models in the background so newly pulled ClearML runs appear automatically
+  useEffect(() => {
+    if (evalRunning || showLogs) return
+    const refreshIfVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void loadOverview(true)
+      }
+    }
+    const id = window.setInterval(refreshIfVisible, 30000)
+    window.addEventListener('focus', refreshIfVisible)
+    document.addEventListener('visibilitychange', refreshIfVisible)
+    return () => {
+      window.clearInterval(id)
+      window.removeEventListener('focus', refreshIfVisible)
+      document.removeEventListener('visibilitychange', refreshIfVisible)
+    }
+  }, [evalRunning, showLogs, loadOverview])
 
   const triggerEval = async (runDir: string) => {
     setStartingEval(true)
@@ -1332,7 +1384,7 @@ export const EvalTab: React.FC<Props> = ({ theme, initialRunDir, onUseInDeploy, 
             </div>
             <button
               type="button"
-              onClick={loadOverview}
+              onClick={() => void loadOverview(false)}
               className="px-2 py-1 rounded-lg text-[11px] font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 cursor-pointer"
             >
               Reload
@@ -1579,8 +1631,11 @@ export const EvalTab: React.FC<Props> = ({ theme, initialRunDir, onUseInDeploy, 
                     </span>
                   )}
                 </div>
-                <div className="text-[11px] text-slate-400 tabular-mono mt-1 truncate" title={selectedRun.run_name}>
-                  {ev?.best_ckpt ? `Best: ${ev.best_ckpt} (Ep ${ev.best_epoch})` : selectedRun.run_name}
+                <div className="text-[11px] text-slate-300 tabular-mono mt-1 truncate" title={selectedRun.run_name}>
+                  {selectedRun.run_name}
+                </div>
+                <div className="text-[11px] text-slate-400 tabular-mono mt-0.5 truncate">
+                  {ev?.best_ckpt ? `Best: ${ev.best_ckpt} (Ep ${ev.best_epoch})` : 'No checkpoint evaluated'}
                   {ev?.evaluated_at ? ` · Eval: ${ev.evaluated_at}` : ''}
                 </div>
               </div>
@@ -1615,6 +1670,141 @@ export const EvalTab: React.FC<Props> = ({ theme, initialRunDir, onUseInDeploy, 
                 </button>
               </div>
             </div>
+
+            {/* Training Configuration Card */}
+            {selectedRun.config_details && (() => {
+              const cd = selectedRun.config_details!
+              const arch = cd.architecture
+              const vis = cd.vision
+              const ds = cd.dataset
+              const tr = cd.training
+              const extras = cd.extra_flags ?? []
+              return (
+                <div className="bg-[#131c31] rounded-2xl border border-[#23324d] p-4 shadow-lg space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                        Training Configuration
+                      </h3>
+                      {cd.clearml?.task_id && (
+                        <span
+                          className="px-2 py-0.5 rounded-md text-[10px] font-bold tabular-mono bg-indigo-950/70 border border-indigo-600/50 text-indigo-300"
+                          title={`ClearML Task ${cd.clearml.task_id}`}
+                        >
+                          ClearML {cd.clearml.task_id.slice(0, 8)}
+                        </span>
+                      )}
+                      {cd.task_name && (
+                        <span className="text-[11px] text-slate-400 tabular-mono">{cd.task_name}</span>
+                      )}
+                    </div>
+                    {selectedRun.has_config && (
+                      <div className="flex items-center gap-1.5">
+                        {showRawConfig && rawConfigText && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              navigator.clipboard?.writeText(rawConfigText).then(
+                                () => onToast('Copied .hydra/config.yaml'),
+                                () => onToast('Copy failed', true),
+                              )
+                            }}
+                            className="px-2 py-1 rounded-lg text-[10.5px] font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 cursor-pointer"
+                          >
+                            Copy YAML
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setShowRawConfig((v) => !v)}
+                          className="px-2.5 py-1 rounded-lg text-[10.5px] font-bold bg-slate-900 hover:bg-slate-800 text-sky-300 border border-slate-700 cursor-pointer"
+                        >
+                          {showRawConfig ? 'Hide Raw YAML' : 'Show Raw .hydra/config.yaml'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-2.5 text-[11px]">
+                    {/* Architecture */}
+                    <div className="rounded-xl bg-[#0b1120]/80 border border-slate-800 p-2.5 space-y-1">
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Architecture</div>
+                      <div className="text-slate-200 tabular-mono">
+                        DiTX {arch?.n_layer ?? '?'}L · {arch?.n_head ?? '?'}H · d={arch?.n_emb ?? '?'}
+                      </div>
+                      <div className="text-slate-400 tabular-mono">
+                        To={arch?.n_obs_steps ?? '?'} · Ta={arch?.n_action_steps ?? '?'} · H={arch?.horizon ?? '?'} · steps={arch?.num_inference_steps ?? '?'}
+                      </div>
+                      <div className="text-slate-400 tabular-mono">
+                        hist={String(arch?.state_history ?? false)} · pdrop={arch?.proprio_dropout_prob ?? '–'} · pc={String(arch?.pc_conditioned ?? false)}
+                      </div>
+                    </div>
+
+                    {/* Vision & Aug */}
+                    <div className="rounded-xl bg-[#0b1120]/80 border border-slate-800 p-2.5 space-y-1">
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Vision &amp; Aug</div>
+                      <div className="text-slate-200 tabular-mono truncate" title={vis?.rgb_model ?? ''}>
+                        {vis?.rgb_encoder_type ?? '–'} {vis?.rgb_frozen ? '(frozen)' : '(trainable)'}
+                      </div>
+                      <div className="text-slate-400 tabular-mono truncate" title={vis?.color_jitter ?? 'none'}>
+                        Jitter: {vis?.color_jitter ?? 'off'}
+                      </div>
+                      <div className="text-slate-400 tabular-mono">
+                        Crop: {vis?.random_crop_ratio ?? 'off'} · Keys: {(vis?.rgb_keys ?? []).join(', ') || 'none'}
+                      </div>
+                    </div>
+
+                    {/* Dataset & Training */}
+                    <div className="rounded-xl bg-[#0b1120]/80 border border-slate-800 p-2.5 space-y-1">
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Dataset &amp; Training</div>
+                      <div className="text-slate-200 tabular-mono truncate" title={ds?.zarr_name ?? ''}>
+                        {ds?.class ?? '–'} · height={ds?.height_mode ?? 'none'}
+                      </div>
+                      <div className="text-slate-400 tabular-mono">
+                        ep={tr?.num_epochs ?? '?'} · bs={tr?.batch_size ?? '?'} · lr={tr?.lr ?? '?'} · seed={tr?.seed ?? '?'}
+                      </div>
+                      <div className="text-slate-400 tabular-mono">
+                        val={ds?.val_ratio ?? '?'} · max_ep={ds?.max_train_episodes ?? 'all'} · noise={String(ds?.noise_aug ?? false)}
+                      </div>
+                    </div>
+
+                    {/* Extra / Experimental Flags */}
+                    <div className="rounded-xl bg-[#0b1120]/80 border border-slate-800 p-2.5 space-y-1.5">
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                        Extensions &amp; Extra Flags
+                      </div>
+                      {extras.length === 0 ? (
+                        <div className="text-slate-500 italic">Standard baseline config (no extra flags)</div>
+                      ) : (
+                        <div className="flex flex-wrap gap-1">
+                          {extras.map((f, idx) => (
+                            <span
+                              key={`${f.scope}-${f.key}-${idx}`}
+                              className="px-1.5 py-0.5 rounded bg-sky-950/70 border border-sky-700/50 text-sky-200 text-[10px] tabular-mono"
+                              title={`${f.scope}.${f.key} = ${f.value}`}
+                            >
+                              {f.key}={f.value}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {showRawConfig && (
+                    <div className="bg-[#090e1a] border border-slate-800 rounded-xl p-3 max-h-80 overflow-y-auto">
+                      {rawConfigLoading ? (
+                        <div className="text-xs text-slate-400">Loading .hydra/config.yaml…</div>
+                      ) : (
+                        <pre className="text-[10.5px] leading-relaxed text-slate-300 tabular-mono whitespace-pre-wrap break-all">
+                          {rawConfigText || 'No config available.'}
+                        </pre>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )
+            })()}
 
             {/* TOP ROW: 4 Rollout Gate Tiles + Paired Real Hardware Rollouts Card */}
             <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">

@@ -1469,6 +1469,142 @@ def save_model_archive_state(run_dir: str, archived: bool) -> Dict[str, Any]:
     return {"ok": True, "run_dir": run_dir, "archived": bool(archived), "n_archived": len(cur)}
 
 
+_CORE_POLICY_KEYS = {
+    "_target_", "n_layer", "n_head", "n_emb", "visual_cond_len", "qkv_bias", "qk_norm",
+    "language_conditioned", "pre_norm_modality", "wrist_conditioned", "rgb_encoder_type",
+    "rgb_keys", "wrist_encoder_cfg", "flow_batch_ratio", "consistency_batch_ratio",
+    "sample_t_mode_flow", "sample_t_mode_consistency", "sample_dt_mode_consistency",
+    "sample_target_t_mode", "denoise_timesteps", "diffusion_timestep_embed_dim",
+    "diffusion_target_t_embed_dim", "encoder_type", "encoder_output_dim", "horizon",
+    "n_action_steps", "n_obs_steps", "num_inference_steps", "shape_meta",
+    "proprio_dropout_prob", "pc_obs_steps", "state_history", "use_pc_color",
+    "pointnet_type", "downsample_points", "pointcloud_encoder_cfg", "pc_conditioned",
+}
+
+_CORE_DATASET_KEYS = {
+    "_target_", "zarr_path", "horizon", "pad_before", "pad_after", "seed", "val_ratio",
+    "max_train_episodes", "use_wrist_rgb", "use_front_rgb", "wrist_obs_steps",
+    "front_obs_steps", "height_mode", "n_obs_steps", "assert_invariants",
+    "normalizer_samples", "use_noise_augmentation", "pc_xyz_noise_std",
+    "agent_pos_noise_std",
+}
+
+
+def _extract_config_details(run_host: pathlib.Path) -> Optional[Dict[str, Any]]:
+    """Extract a scalable, structured training configuration summary from .hydra/config.yaml + .clearml_task.json."""
+    cfg_p = run_host / ".hydra" / "config.yaml"
+    cml_p = run_host / ".clearml_task.json"
+    cfg: Dict[str, Any] = {}
+    if cfg_p.is_file():
+        try:
+            cfg = yaml.safe_load(cfg_p.read_text(encoding="utf-8")) or {}
+        except Exception:
+            cfg = {}
+    cml: Optional[Dict[str, Any]] = None
+    if cml_p.is_file():
+        try:
+            cml = json.loads(cml_p.read_text(encoding="utf-8"))
+        except Exception:
+            cml = None
+    if not cfg and not cml:
+        return None
+
+    pol = cfg.get("policy") or {}
+    task = cfg.get("task") or {}
+    ds = task.get("dataset") or {}
+    tr = cfg.get("training") or {}
+    opt = cfg.get("optimizer") or {}
+    dl = cfg.get("dataloader") or {}
+    we = pol.get("wrist_encoder_cfg") or {}
+    pce = pol.get("pointcloud_encoder_cfg") or {}
+    log_cfg = cfg.get("logging") or {}
+
+    zarr_raw = str(ds.get("zarr_path") or "")
+    zarr_name = pathlib.Path(zarr_raw).name if zarr_raw else None
+
+    cj = we.get("color_jitter")
+    if isinstance(cj, dict):
+        aug_cj = f"b={cj.get('brightness', 0)} c={cj.get('contrast', 0)} s={cj.get('saturation', 0)} h={cj.get('hue', 0)}"
+    elif cj:
+        aug_cj = str(cj)
+    else:
+        aug_cj = None
+
+    # Automatically collect ANY extra / non-core policy & dataset flags so future features appear with zero UI changes
+    extra_flags: List[Dict[str, str]] = []
+    for k, v in pol.items():
+        if k not in _CORE_POLICY_KEYS and v is not None and not isinstance(v, (dict, list)):
+            extra_flags.append({"scope": "policy", "key": str(k), "value": str(v)})
+        elif k not in _CORE_POLICY_KEYS and isinstance(v, list) and len(v) <= 6:
+            extra_flags.append({"scope": "policy", "key": str(k), "value": str(v)})
+    for k, v in ds.items():
+        if k not in _CORE_DATASET_KEYS and v is not None and not isinstance(v, (dict, list)):
+            extra_flags.append({"scope": "dataset", "key": str(k), "value": str(v)})
+    # Also surface non-default state_mlp_dropout if explicitly set inside pointcloud_encoder_cfg
+    if "state_mlp_dropout" in pce:
+        extra_flags.append({"scope": "state_mlp", "key": "dropout", "value": str(pce.get("state_mlp_dropout"))})
+
+    target_ds = str(ds.get("_target_") or "")
+    dataset_cls = target_ds.rsplit(".", 1)[-1] if target_ds else None
+
+    return {
+        "exp_name": str(cfg.get("exp_name") or "") or None,
+        "task_name": str(task.get("name") or task.get("task_name") or "") or None,
+        "architecture": {
+            "n_layer": pol.get("n_layer"),
+            "n_head": pol.get("n_head"),
+            "n_emb": pol.get("n_emb"),
+            "horizon": cfg.get("horizon"),
+            "n_obs_steps": cfg.get("n_obs_steps"),
+            "n_action_steps": cfg.get("n_action_steps"),
+            "state_history": pol.get("state_history"),
+            "proprio_dropout_prob": pol.get("proprio_dropout_prob"),
+            "state_mlp_size": pce.get("state_mlp_size"),
+            "pc_conditioned": pol.get("pc_conditioned"),
+            "denoise_timesteps": pol.get("denoise_timesteps"),
+            "num_inference_steps": pol.get("num_inference_steps"),
+            "flow_ratio": pol.get("flow_batch_ratio"),
+            "ct_ratio": pol.get("consistency_batch_ratio"),
+        },
+        "vision": {
+            "rgb_encoder_type": pol.get("rgb_encoder_type"),
+            "rgb_model": we.get("model_name"),
+            "rgb_frozen": we.get("frozen"),
+            "rgb_keys": pol.get("rgb_keys"),
+            "color_jitter": aug_cj,
+            "random_crop_ratio": we.get("random_crop_ratio"),
+            "wrist_encoder_lr": cfg.get("wrist_encoder_lr"),
+        },
+        "dataset": {
+            "class": dataset_cls,
+            "zarr_name": zarr_name,
+            "height_mode": ds.get("height_mode"),
+            "val_ratio": ds.get("val_ratio"),
+            "max_train_episodes": ds.get("max_train_episodes"),
+            "noise_aug": ds.get("use_noise_augmentation"),
+            "agent_pos_noise_std": ds.get("agent_pos_noise_std"),
+        },
+        "training": {
+            "num_epochs": tr.get("num_epochs"),
+            "batch_size": dl.get("batch_size"),
+            "lr": opt.get("lr"),
+            "weight_decay": opt.get("weight_decay"),
+            "lr_scheduler": tr.get("lr_scheduler"),
+            "seed": tr.get("seed"),
+            "use_ema": tr.get("use_ema"),
+            "grad_accum": tr.get("gradient_accumulate_every"),
+            "wandb_group": log_cfg.get("group"),
+        },
+        "extra_flags": extra_flags,
+        "clearml": {
+            "task_id": cml.get("task_id"),
+            "task_name": cml.get("task_name"),
+            "tags": cml.get("tags"),
+            "pulled_at": cml.get("pulled_at"),
+        } if cml else None,
+    }
+
+
 def scan_eval_overview() -> Dict[str, Any]:
     """Aggregate offline eval_summary.json + real hardware rollout outcomes across all runs."""
     catalog = scan_models_catalog()
@@ -1529,6 +1665,8 @@ def scan_eval_overview() -> Dict[str, Any]:
             "has_eval": eval_summary is not None,
             "has_traces": (run_host / "eval_traces.json").is_file(),
             "has_report": (run_host / "eval_report.md").is_file(),
+            "has_config": (run_host / ".hydra" / "config.yaml").is_file(),
+            "config_details": _extract_config_details(run_host),
             "eval_summary": eval_summary,
             "real_rollouts": real_summary,
         })
@@ -2256,6 +2394,13 @@ def make_handler(app: WorkbenchApp):
                 qs = urllib.parse.parse_qs(query)
                 rd = (qs.get("run_dir") or [""])[0]
                 code, payload = read_eval_artifact(rd, "eval_report.md")
+                self._send_json(code, payload)
+                return
+
+            if path == "/api/eval/config":
+                qs = urllib.parse.parse_qs(query)
+                rd = (qs.get("run_dir") or [""])[0]
+                code, payload = read_eval_artifact(rd, ".hydra/config.yaml")
                 self._send_json(code, payload)
                 return
 

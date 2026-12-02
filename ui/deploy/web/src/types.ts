@@ -312,11 +312,70 @@ export interface DiscoveredRun {
   }
 }
 
+export interface EvalConfigDetails {
+  exp_name?: string | null
+  task_name?: string | null
+  architecture?: {
+    n_layer?: number | null
+    n_head?: number | null
+    n_emb?: number | null
+    horizon?: number | null
+    n_obs_steps?: number | null
+    n_action_steps?: number | null
+    state_history?: boolean | null
+    proprio_dropout_prob?: number | null
+    state_mlp_size?: number[] | null
+    pc_conditioned?: boolean | null
+    denoise_timesteps?: number | null
+    num_inference_steps?: number | null
+    flow_ratio?: number | null
+    ct_ratio?: number | null
+  }
+  vision?: {
+    rgb_encoder_type?: string | null
+    rgb_model?: string | null
+    rgb_frozen?: boolean | null
+    rgb_keys?: string[] | null
+    color_jitter?: string | null
+    random_crop_ratio?: number | null
+    wrist_encoder_lr?: number | null
+  }
+  dataset?: {
+    class?: string | null
+    zarr_name?: string | null
+    height_mode?: string | null
+    val_ratio?: number | null
+    max_train_episodes?: number | null
+    noise_aug?: boolean | null
+    agent_pos_noise_std?: number | null
+  }
+  training?: {
+    num_epochs?: number | null
+    batch_size?: number | null
+    lr?: number | null
+    weight_decay?: number | null
+    lr_scheduler?: string | null
+    seed?: number | null
+    use_ema?: boolean | null
+    grad_accum?: number | null
+    wandb_group?: string | null
+  }
+  extra_flags?: Array<{ scope: string; key: string; value: string }>
+  clearml?: {
+    task_id?: string | null
+    task_name?: string | null
+    tags?: string[] | null
+    pulled_at?: string | null
+  } | null
+}
+
 export interface EvalOverviewRun extends DiscoveredRun {
   archived?: boolean
   has_eval: boolean
   has_traces: boolean
   has_report: boolean
+  has_config?: boolean
+  config_details?: EvalConfigDetails | null
   eval_summary: EvalSummary | null
   real_rollouts: RealRolloutAggregate | null
 }

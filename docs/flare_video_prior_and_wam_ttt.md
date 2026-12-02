@@ -276,3 +276,14 @@ Erst wenn Stufe 1 nachweislich einen sauberen Future-Latent-Prior liefert (`fl_c
 2. **Pfad 2B — Mini-WAM-TTT-Fast-Weight-Branch im `DiTX`:**
    - Ein kleiner Fast-Weight-MLP-Residual-Zweig ($f_W$ mit $\mathcal{L}_{\text{FL}} + \lambda \mathcal{L}_{\text{KVM}}$) an den visuellen Tokens.
    - **Realistische Voraussetzung:** Erst sinnvoll, sobald mehrere klar unterscheidbare Task-Varianten + gepaarte Video-Demos vorliegen, damit ein echtes Meta-Training die $(Q, K, V)$-Projektionen überhaupt ausrichten kann.
+
+---
+
+## 9. Experimentelle Ergebnisse Stufe 1 (`0046`–`0053`, 2026-12-01/02)
+
+Die vollständige 2×5-Ablation (Variante B: FLARE `off=8`, `off=20`, DreamVLA Dynamic-Region Weighting und DreamVLA Block-Wise Future-$\Delta z$ Geometry Token) wurde symmetrisch auf **REL** (`#0033` → `0046`, `0048`–`0050`) und **ABS** (`#0045` → `0047`, `0051`–`0053`) durchgeführt und in [`flare_dreamvla_ablation_2x5_inv_ctrl_k20.md`](../data/rollouts/analysis/investigations/flare_ablation/flare_dreamvla_ablation_2x5_inv_ctrl_k20.md) dokumentiert.
+
+- **REL-Sieger (`0050`, `off=20 + Dyn + Geom`):** `3D Pos MAE = 28,96 mm` (`-3,34 mm` vs. `#0033`), `Z MAE = 12,70 mm`, $Z_{\text{CL}} = +4,5 / -11,7\,\text{mm}$, `Latenz = 27,4 ms`, `val_fl_cos = 0.947` vs. Copy `0.916`, `val_fl_geom_mae = 26,0 mm` (`Gate = WARN`).
+- **ABS-Sieger (`0052`, `off=20 + Dyn`):** `Z MAE = 14,84 mm` (`-2,8 mm` vs. `#0045`), `seed_std = 6,43 mm` (Bestwert aller 10 Runs), $Z_{\text{CL}} = -1,0 / -10,1\,\text{mm}$, $Z_{\text{OL,min}} = -1,0\,\text{mm}$, `CV_act = 0,274`, `Latenz = 28,6 ms` (`Gate = WARN`).
+- **Entscheidung zu Variante C & Menschenvideos:** Da `DINOv3` eingefroren ist, der reine Aux-Loss-Gewinn bei ~10 % Offline-MAE liegt (bei leicht gesunkenem `shuf_wrist` auf REL) und die Tesollo DG5F einen starken Embodiment-Gap zu Menschenhänden hat, wird **Variante C (Video-only-Co-Training auf gefrorenem DINOv3) vorerst nicht implementiert**. Nächster Schritt ist der direkte Hardware-A/B-Test (`0050` vs. `#0033`, `0052` vs. `#0045`). Für ein zukünftiges Human-Video-Flywheel (z. B. Pappgefache / variable Boxhöhen) ist ein **embodiment-agnostischer Objekt-Flow-Ansatz (Im2Flow2Act-Prinzip: feste Übersichtskamera + SAM2/CoTracker3)** gegenüber Human-Hand-Retargeting oder reinem DINO-FLARE zu bevorzugen.
+

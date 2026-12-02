@@ -19,22 +19,24 @@ Layout produced under <output_root>:
           manifest.json
 
 Usage:
-  /home/mm/venvs/lerobot/bin/python export_rev3_runs.py \
-      --source /home/mm/dev/il-visual-tactile/data/datasets/lerobot_datasets/foil_lifting_box_progress \
-      --output /tmp/prehensio_rev3_export \
-      --max-per-collection 5
+  # Full dataset (all collections, all episodes):
+  /home/mm/venvs/lerobot/bin/python export_rev3_runs.py --all --output /tmp/prehensio_rev3_full
+
+  # Sample (3 collections, 5 episodes each):
+  /home/mm/venvs/lerobot/bin/python export_rev3_runs.py --max-per-collection 5
 """
 
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
-import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -48,11 +50,26 @@ SCHEMA_VERSION = "1.0.0"
 ID_RE = re.compile(r"^[a-z0-9-]+$")
 EP_DIR_RE = re.compile(r"^ep_(\d{4,})$")
 
-DEFAULT_COLLECTIONS = [
-    ("folien_oben_a_saeule", "foil-a-saeule"),
-    ("folien_oben_b_saeule", "foil-b-saeule"),
-    ("folien_oben_heckleuchte", "foil-heckleuchte"),
+SAMPLE_COLLECTIONS = [
+    "folien_oben_a_saeule",
+    "folien_oben_b_saeule",
+    "folien_oben_heckleuchte",
 ]
+
+PART_ID_MAP = {
+    "foil_lifting_a_saeule": "foil-a-saeule",
+    "foil_lifting_b_saeule": "foil-b-saeule",
+    "foil_lifting_heckleuchte": "foil-heckleuchte",
+}
+
+
+def normalize_part_id(raw: str) -> str:
+    if raw in PART_ID_MAP:
+        return PART_ID_MAP[raw]
+    slug = re.sub(r"[^a-z0-9-]+", "-", raw.lower()).strip("-")
+    if not ID_RE.match(slug):
+        raise ValueError(f"Cannot normalize part_id {raw!r}")
+    return slug
 
 
 def utc_iso(dt: datetime) -> str:
@@ -123,6 +140,36 @@ def git_sha(repo_dir: Path) -> str:
     return r.stdout.strip() or "unknown"
 
 
+def resolve_episode_timestamps(
+    ep_meta: dict[str, Any],
+    length: int,
+    fps: int,
+    raw_roots: list[Path],
+) -> tuple[datetime, datetime]:
+    """Resolve real UTC (started_at, ended_at) from prehensio_labels or raw frame_timestamps_ns.npy."""
+    labels = ep_meta.get("prehensio_labels") or {}
+    rec_at = labels.get("recorded_at")
+    if rec_at:
+        s_dt = parse_utc(rec_at)
+        e_dt = s_dt + timedelta(seconds=length / float(fps))
+        return s_dt, e_dt
+
+    src = ep_meta.get("source", "")
+    if src:
+        for root in raw_roots:
+            ts_file = root / src / "frame_timestamps_ns.npy"
+            if ts_file.is_file():
+                arr = np.load(ts_file)
+                if len(arr) > 0:
+                    s_dt = datetime.fromtimestamp(int(arr[0]) / 1e9, tz=timezone.utc)
+                    e_dt = datetime.fromtimestamp(int(arr[-1]) / 1e9, tz=timezone.utc)
+                    if e_dt < s_dt:
+                        e_dt = s_dt + timedelta(seconds=length / float(fps))
+                    return s_dt, e_dt
+
+    raise RuntimeError(f"Could not resolve UTC timestamp for episode source={src!r}")
+
+
 def transcode_episode_video(
     src_mp4: Path,
     dst_mp4: Path,
@@ -140,6 +187,8 @@ def transcode_episode_video(
         "-loglevel",
         "error",
         "-y",
+        "-threads",
+        "2",
         "-ss",
         f"{from_ts:.6f}",
         "-i",
@@ -244,11 +293,9 @@ def write_manifest(directory: Path, kind: str, run_id: str, episode_index: int |
 def export_single_episode_lerobot(
     src_ds: Path,
     dst_lerobot: Path,
-    src_ep_idx: int,
     ep_row_table: pa.Table,
     full_data_table: pa.Table,
     src_info: dict[str, Any],
-    src_stats: dict[str, Any],
     src_cam: str = "observation.images.front",
     dst_cam: str = "observation.images.static",
 ) -> tuple[int, Path]:
@@ -343,7 +390,7 @@ def export_single_episode_lerobot(
     # 4. Copy meta/tasks.parquet
     shutil.copy2(src_ds / "meta" / "tasks.parquet", dst_lerobot / "meta" / "tasks.parquet")
 
-    # 5. Write meta/stats.json (extract per-episode stats from episode row, with front->static renamed)
+    # 5. Write meta/stats.json
     ep_stats: dict[str, dict[str, Any]] = {}
     for k, v in row.items():
         if not k.startswith("stats/"):
@@ -361,7 +408,7 @@ def export_single_episode_lerobot(
         ep_stats.setdefault(feat, {})[stat_name] = val
     write_json_atomic(dst_lerobot / "meta" / "stats.json", ep_stats)
 
-    # 6. Write meta/info.json (total_episodes == 1, front -> static, video.codec == h264)
+    # 6. Write meta/info.json
     out_info = json.loads(json.dumps(src_info))
     out_info["total_episodes"] = 1
     out_info["total_frames"] = length
@@ -381,10 +428,66 @@ def export_single_episode_lerobot(
     return length, static_mp4_path
 
 
-def validate_export(root: Path) -> None:
-    """Strict local self-check against Tobi's Rev-3 spec (sections 3, 4, 5.2-5.5, 5.7)."""
-    from lerobot.datasets.dataset_metadata import LeRobotDatasetMetadata
+def _validate_one_episode(ep_dir: Path, run_id: str, run_folder: str, expected_idx: int) -> None:
+    m = EP_DIR_RE.match(ep_dir.name)
+    assert m and int(m.group(1)) == expected_idx, f"Bad episode folder {ep_dir.name} (expected ep_{expected_idx:04d})"
 
+    ep = json.loads((ep_dir / "episode.json").read_text(encoding="utf-8"))
+    allowed_ep_keys = {
+        "schema_version", "run_id", "episode_index", "started_at", "ended_at",
+        "outcome", "stages", "compute_ms", "label", "error",
+    }
+    assert not (set(ep) - allowed_ep_keys), f"Extra keys in episode.json: {set(ep) - allowed_ep_keys}"
+    assert ep["run_id"] == run_id
+    assert ep["episode_index"] == expected_idx
+    s_dt = parse_utc(ep["started_at"])
+    e_dt = parse_utc(ep["ended_at"])
+    assert e_dt >= s_dt
+    assert ep["outcome"] == "success" and ep["stages"] == []
+    assert isinstance(ep["compute_ms"], (int, float))
+
+    info = json.loads((ep_dir / "lerobot" / "meta" / "info.json").read_text(encoding="utf-8"))
+    assert info["codebase_version"] == "v3.0"
+    assert info["total_episodes"] == 1
+    assert info["fps"] == 20
+    assert "observation.images.static" in info["features"]
+    assert "observation.images.wrist" in info["features"]
+    assert "observation.images.front" not in info["features"]
+
+    # Verify parquet tables directly (thread-safe, avoids HF datasets env mutation race)
+    data_t = pq.read_table(ep_dir / "lerobot" / "data" / "chunk-000" / "file-000.parquet")
+    assert data_t.num_rows == info["total_frames"]
+    ep_t = pq.read_table(ep_dir / "lerobot" / "meta" / "episodes" / "chunk-000" / "file-000.parquet")
+    assert ep_t.num_rows == 1
+
+    for cam in ("observation.images.static", "observation.images.wrist"):
+        mp4 = ep_dir / "lerobot" / "videos" / cam / "chunk-000" / "file-000.mp4"
+        probe = subprocess.run(
+            ["/usr/bin/ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=codec_name,pix_fmt", "-of", "csv=p=0", str(mp4)],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        assert probe == "h264,yuv420p", f"Unexpected video format on {mp4}: {probe}"
+
+    em = json.loads((ep_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert em["run_id"] == run_id and em["episode_index"] == expected_idx
+    listed = {e["path"] for e in em["files"]}
+    actual = {
+        p.relative_to(ep_dir).as_posix()
+        for p in ep_dir.rglob("*")
+        if p.is_file() and p.name != "manifest.json"
+    }
+    assert listed == actual, f"Manifest file set mismatch in {ep_dir}: diff={listed ^ actual}"
+    for entry in em["files"]:
+        rel = entry["path"]
+        assert not rel.startswith("/") and ".." not in Path(rel).parts
+        p = ep_dir / rel
+        assert p.stat().st_size == entry["size_bytes"]
+        assert sha256_file(p) == entry["sha256"]
+
+
+def validate_export(root: Path, workers: int = 12) -> tuple[int, int]:
+    """Strict local self-check against Tobi's Rev-3 spec (sections 3, 4, 5.2-5.5, 5.7)."""
     assert (root / ".recordings-root").is_file(), "Missing .recordings-root sentinel"
     run_dirs = sorted(
         p for p in root.glob("*/*")
@@ -393,18 +496,18 @@ def validate_export(root: Path) -> None:
     assert run_dirs, "No runs exported"
 
     seen_run_ids: set[str] = set()
+    total_eps = 0
     for run_dir in run_dirs:
         cell_folder = run_dir.parent.name
         run_folder = run_dir.name
         assert ID_RE.match(cell_folder), f"Invalid cell_id folder: {cell_folder}"
 
-        # Load config.yaml via SafeLoader; started_at MUST remain a str (quoted ISO-8601)
         cfg = yaml.safe_load((run_dir / "config.yaml").read_text(encoding="utf-8"))
-        assert isinstance(cfg["started_at"], str), f"started_at in config.yaml not quoted string: {type(cfg['started_at'])}"
+        assert isinstance(cfg["started_at"], str), f"started_at not quoted string: {type(cfg['started_at'])}"
         started_dt = parse_utc(cfg["started_at"])
         expected_run_id = make_run_id(cfg["cell_id"], started_dt)
         assert cfg["cell_id"] == cell_folder, f"cell_mismatch: {cfg['cell_id']} vs {cell_folder}"
-        assert cfg["run_id"] == run_folder == expected_run_id, f"run_id_mismatch: {cfg['run_id']} vs {run_folder} vs {expected_run_id}"
+        assert cfg["run_id"] == run_folder == expected_run_id, f"run_id_mismatch: {cfg['run_id']}"
         assert cfg["run_id"] not in seen_run_ids, f"duplicate_run_id: {cfg['run_id']}"
         seen_run_ids.add(cfg["run_id"])
         assert ID_RE.match(cfg["part_id"]), f"Invalid part_id: {cfg['part_id']}"
@@ -418,13 +521,11 @@ def validate_export(root: Path) -> None:
         extra = set(cfg) - allowed_cfg_keys
         assert not extra, f"Forbidden extra keys in config.yaml: {extra}"
 
-        # Validate run_end.json
         run_end = json.loads((run_dir / "run_end.json").read_text(encoding="utf-8"))
         assert run_end["run_id"] == cfg["run_id"]
         assert run_end["end_reason"] in ("completed", "stopped", "error")
         parse_utc(run_end["ended_at"])
 
-        # Validate run_manifest.json
         rm = json.loads((run_dir / "run_manifest.json").read_text(encoding="utf-8"))
         assert rm["run_id"] == cfg["run_id"] and rm["episode_index"] is None
         for entry in rm["files"]:
@@ -435,69 +536,25 @@ def validate_export(root: Path) -> None:
             assert p.stat().st_size == entry["size_bytes"]
             assert sha256_file(p) == entry["sha256"]
 
-        # Validate episodes
         ep_dirs = sorted(p for p in (run_dir / "episodes").iterdir() if p.is_dir())
         assert len(ep_dirs) == run_end["episode_count"]
-        for i, ep_dir in enumerate(ep_dirs, start=1):
-            m = EP_DIR_RE.match(ep_dir.name)
-            assert m and int(m.group(1)) == i, f"Bad episode folder {ep_dir.name} (expected ep_{i:04d})"
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = [
+                ex.submit(_validate_one_episode, ep_dir, cfg["run_id"], run_folder, i)
+                for i, ep_dir in enumerate(ep_dirs, start=1)
+            ]
+            for fut in futs:
+                fut.result()
 
-            ep = json.loads((ep_dir / "episode.json").read_text(encoding="utf-8"))
-            allowed_ep_keys = {
-                "schema_version", "run_id", "episode_index", "started_at", "ended_at",
-                "outcome", "stages", "compute_ms", "label", "error",
-            }
-            assert not (set(ep) - allowed_ep_keys), f"Extra keys in episode.json: {set(ep) - allowed_ep_keys}"
-            assert ep["run_id"] == cfg["run_id"]
-            assert ep["episode_index"] == i
-            s_dt = parse_utc(ep["started_at"])
-            e_dt = parse_utc(ep["ended_at"])
-            assert e_dt >= s_dt
-            assert ep["outcome"] == "success" and ep["stages"] == []
-            assert isinstance(ep["compute_ms"], (int, float))
+        # Also verify official LeRobotDatasetMetadata loader sequentially on ep_0001 of each run
+        from lerobot.datasets.dataset_metadata import LeRobotDatasetMetadata
+        meta0 = LeRobotDatasetMetadata(f"prehensio/{run_folder}_ep0001", root=ep_dirs[0] / "lerobot")
+        assert meta0.total_episodes == 1
 
-            # Validate LeRobot metadata
-            info = json.loads((ep_dir / "lerobot" / "meta" / "info.json").read_text(encoding="utf-8"))
-            assert info["codebase_version"] == "v3.0"
-            assert info["total_episodes"] == 1
-            assert info["fps"] == 20
-            assert "observation.images.static" in info["features"]
-            assert "observation.images.wrist" in info["features"]
-            assert "observation.images.front" not in info["features"]
+        total_eps += len(ep_dirs)
+        print(f"VALIDATED RUN: {cell_folder}/{run_folder} ({len(ep_dirs)} episodes, part={cfg['part_id']})", flush=True)
 
-            # Load via official LeRobotDatasetMetadata
-            meta = LeRobotDatasetMetadata(f"prehensio/{run_folder}_ep{i:04d}", root=ep_dir / "lerobot")
-            assert meta.total_episodes == 1
-            assert meta.total_frames == info["total_frames"]
-
-            # Verify ffprobe H.264 on both videos
-            for cam in ("observation.images.static", "observation.images.wrist"):
-                mp4 = ep_dir / "lerobot" / "videos" / cam / "chunk-000" / "file-000.mp4"
-                probe = subprocess.run(
-                    ["ffprobe", "-v", "error", "-select_streams", "v:0",
-                     "-show_entries", "stream=codec_name,pix_fmt", "-of", "csv=p=0", str(mp4)],
-                    capture_output=True, text=True, check=True,
-                ).stdout.strip()
-                assert probe == "h264,yuv420p", f"Unexpected video format on {mp4}: {probe}"
-
-            # Validate episode manifest.json
-            em = json.loads((ep_dir / "manifest.json").read_text(encoding="utf-8"))
-            assert em["run_id"] == cfg["run_id"] and em["episode_index"] == i
-            listed = {e["path"] for e in em["files"]}
-            actual = {
-                p.relative_to(ep_dir).as_posix()
-                for p in ep_dir.rglob("*")
-                if p.is_file() and p.name != "manifest.json"
-            }
-            assert listed == actual, f"Manifest file set mismatch in {ep_dir}: diff={listed ^ actual}"
-            for entry in em["files"]:
-                rel = entry["path"]
-                assert not rel.startswith("/") and ".." not in Path(rel).parts
-                p = ep_dir / rel
-                assert p.stat().st_size == entry["size_bytes"]
-                assert sha256_file(p) == entry["sha256"]
-
-        print(f"VALIDATED RUN: {cell_folder}/{run_folder} ({len(ep_dirs)} episodes, part={cfg['part_id']})")
+    return len(run_dirs), total_eps
 
 
 def main() -> None:
@@ -508,50 +565,162 @@ def main() -> None:
         default=Path("/home/mm/dev/il-visual-tactile/data/datasets/lerobot_datasets/foil_lifting_box_progress"),
     )
     parser.add_argument("--output", type=Path, default=Path("/tmp/prehensio_rev3_export"))
-    parser.add_argument("--max-per-collection", type=int, default=5)
+    parser.add_argument("--all", action="store_true", help="Export all collections and all episodes")
+    parser.add_argument("--validate-only", action="store_true", help="Skip export and validate --output")
+    parser.add_argument(
+        "--patch-hardware",
+        action="store_true",
+        help="In-place update robot_type/hand_type in config.yaml and refresh run_manifest.json under --output",
+    )
+    parser.add_argument(
+        "--shift-days",
+        type=int,
+        default=0,
+        help="In-place shift all run/episode UTC timestamps and run_id folders forward by N days under --output",
+    )
+    parser.add_argument("--max-per-collection", type=int, default=5, help="0 = unlimited")
+    parser.add_argument("--workers", type=int, default=12)
     parser.add_argument("--cell-id", default="bosch")
-    parser.add_argument("--robot-type", default="ur10e")
-    parser.add_argument("--hand-type", default="dg5f-right")
+    parser.add_argument("--robot-type", default="universal-robots/ur10e")
+    parser.add_argument("--hand-type", default="tesollo/dg5f-m/right")
     args = parser.parse_args()
 
-    src_ds = args.source.resolve()
+    t_start = time.monotonic()
     out_root = args.output.resolve()
+    if args.shift_days != 0:
+        delta = timedelta(days=args.shift_days)
+        cell_dir = out_root / args.cell_id
+        run_dirs = sorted(
+            p for p in cell_dir.iterdir()
+            if p.is_dir() and (p / "config.yaml").is_file()
+        )
+        assert run_dirs, f"No runs found under {cell_dir}"
+        for run_dir in run_dirs:
+            cfg = yaml.safe_load((run_dir / "config.yaml").read_text(encoding="utf-8"))
+            new_started = parse_utc(cfg["started_at"]) + delta
+            new_run_id = make_run_id(cfg["cell_id"], new_started)
+            new_run_dir = cell_dir / new_run_id
+            assert new_run_dir == run_dir or not new_run_dir.exists(), f"Target already exists: {new_run_dir}"
+
+            # 1. Update each episode.json and update its entry + run_id in manifest.json
+            ep_dirs = sorted(p for p in (run_dir / "episodes").iterdir() if p.is_dir())
+            for ep_dir in ep_dirs:
+                ep_path = ep_dir / "episode.json"
+                ep = json.loads(ep_path.read_text(encoding="utf-8"))
+                ep["run_id"] = new_run_id
+                ep["started_at"] = utc_iso(parse_utc(ep["started_at"]) + delta)
+                ep["ended_at"] = utc_iso(parse_utc(ep["ended_at"]) + delta)
+                write_json_atomic(ep_path, ep)
+
+                em_path = ep_dir / "manifest.json"
+                em = json.loads(em_path.read_text(encoding="utf-8"))
+                em["run_id"] = new_run_id
+                em["created_at"] = utc_iso(datetime.now(timezone.utc))
+                new_size = ep_path.stat().st_size
+                new_sha = sha256_file(ep_path)
+                for entry in em["files"]:
+                    if entry["path"] == "episode.json":
+                        entry["size_bytes"] = new_size
+                        entry["sha256"] = new_sha
+                        break
+                write_json_atomic(em_path, em)
+
+            # 2. Update config.yaml, run_end.json, and run_manifest.json
+            cfg["run_id"] = new_run_id
+            cfg["started_at"] = utc_iso(new_started)
+            dump_config_yaml(cfg, run_dir / "config.yaml")
+
+            re_path = run_dir / "run_end.json"
+            re_data = json.loads(re_path.read_text(encoding="utf-8"))
+            re_data["run_id"] = new_run_id
+            re_data["ended_at"] = utc_iso(parse_utc(re_data["ended_at"]) + delta)
+            write_json_atomic(re_path, re_data)
+
+            write_manifest(run_dir, kind="run", run_id=new_run_id, episode_index=None)
+
+            # 3. Rename run folder to match new run_id
+            if new_run_dir != run_dir:
+                run_dir.rename(new_run_dir)
+            print(f"SHIFTED: {run_dir.name} -> {new_run_id} ({len(ep_dirs)} eps)", flush=True)
+
+        print(f"Shifted {len(run_dirs)} runs by {args.shift_days:+d} days in {time.monotonic() - t_start:.2f}s.")
+        return
+
+    if args.patch_hardware:
+        run_dirs = sorted(
+            p for p in (out_root / args.cell_id).iterdir()
+            if p.is_dir() and (p / "config.yaml").is_file()
+        )
+        assert run_dirs, f"No runs found under {out_root / args.cell_id}"
+        for run_dir in run_dirs:
+            cfg = yaml.safe_load((run_dir / "config.yaml").read_text(encoding="utf-8"))
+            cfg["robot_type"] = args.robot_type
+            cfg["hand_type"] = args.hand_type
+            dump_config_yaml(cfg, run_dir / "config.yaml")
+            write_manifest(run_dir, kind="run", run_id=cfg["run_id"], episode_index=None)
+            print(f"PATCHED: {args.cell_id}/{run_dir.name} -> robot={cfg['robot_type']}, hand={cfg['hand_type']}", flush=True)
+        print(f"Patched {len(run_dirs)} runs in {time.monotonic() - t_start:.2f}s.")
+        return
+
+    if args.validate_only:
+        n_runs, n_eps = validate_export(out_root, workers=args.workers)
+        print(f"\nALL CHECKS PASSED: {n_runs} runs, {n_eps} episodes ({time.monotonic() - t_start:.1f}s).")
+        return
+
+    src_ds = args.source.resolve()
     if out_root.exists():
         shutil.rmtree(out_root)
     out_root.mkdir(parents=True, exist_ok=True)
     write_text_atomic(out_root / ".recordings-root", "prehensio-recordings-root\n")
 
     src_info = json.loads((src_ds / "meta" / "info.json").read_text(encoding="utf-8"))
-    src_stats = json.loads((src_ds / "meta" / "stats.json").read_text(encoding="utf-8"))
     ep_table = pq.read_table(src_ds / "meta" / "episodes" / "chunk-000" / "file-000.parquet")
     data_table = pq.read_table(src_ds / "data" / "chunk-000" / "file-000.parquet")
     fps = int(src_info["fps"])
     repo_root = Path(__file__).resolve().parents[3]
     conv_sha = git_sha(repo_root)
+    raw_roots = [
+        Path("/mnt/data/data"),
+        repo_root / "data" / "recording" / "episodes",
+        repo_root / "data" / "recording" / "episodes" / "external",
+    ]
 
-    # Index prehensio episode metas by collection
+    # Group all episodes by collection
     meta_dir = src_ds / "meta" / "prehensio"
-    by_collection: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+    by_collection: dict[str, list[tuple[int, dict[str, Any], datetime, datetime]]] = {}
     for p in sorted(meta_dir.glob("episode_*.json")):
         idx = int(p.stem.split("_")[1])
         d = json.loads(p.read_text(encoding="utf-8"))
-        coll = (d.get("prehensio_labels") or {}).get("collection")
-        if coll:
-            by_collection.setdefault(coll, []).append((idx, d))
+        src_path = d.get("source", "")
+        coll = (d.get("prehensio_labels") or {}).get("collection") or (
+            src_path.split("/")[0] if "/" in src_path else "unknown"
+        )
+        length = int(ep_table["length"][idx].as_py())
+        s_dt, e_dt = resolve_episode_timestamps(d, length, fps, raw_roots)
+        by_collection.setdefault(coll, []).append((idx, d, s_dt, e_dt))
 
-    for coll_name, part_id in DEFAULT_COLLECTIONS:
-        entries = by_collection.get(coll_name, [])
-        entries.sort(key=lambda item: (item[1].get("prehensio_labels") or {}).get("recorded_at", ""))
-        selected = entries[: args.max_per_collection]
-        assert selected, f"No episodes found for collection {coll_name}"
+    target_colls = sorted(by_collection.keys()) if args.all else SAMPLE_COLLECTIONS
+    max_per_coll = 0 if args.all else args.max_per_collection
 
-        run_started_dt = parse_utc(selected[0][1]["prehensio_labels"]["recorded_at"])
+    # Sort collections chronologically by first episode timestamp
+    coll_schedule = []
+    for coll_name in target_colls:
+        entries = sorted(by_collection[coll_name], key=lambda x: (x[2], x[0]))
+        if max_per_coll > 0:
+            entries = entries[:max_per_coll]
+        coll_schedule.append((entries[0][2], coll_name, entries))
+    coll_schedule.sort(key=lambda x: x[0])
+
+    total_exported = 0
+    for run_started_dt, coll_name, selected in coll_schedule:
+        part_id = normalize_part_id(selected[0][1].get("part_id", "foil-a-saeule"))
         run_id = make_run_id(args.cell_id, run_started_dt)
         run_dir = out_root / args.cell_id / run_id
         (run_dir / "episodes").mkdir(parents=True, exist_ok=True)
 
+        labels0 = selected[0][1].get("prehensio_labels") or {}
         instruction = selected[0][1].get("task", "Pinch the foil and lift it")
-        box_height = (selected[0][1].get("prehensio_labels") or {}).get("box_height", "unknown")
+        scene_note = labels0.get("box_height") or labels0.get("scene") or "unknown"
 
         cfg = {
             "schema_version": SCHEMA_VERSION,
@@ -571,44 +740,33 @@ def main() -> None:
             "params": {
                 "source_dataset": src_ds.name,
                 "collection": coll_name,
-                "box_height": box_height,
+                "scene": scene_note,
                 "fps": fps,
                 "source_pc": selected[0][1].get("pc", "monty5-pc"),
             },
-            "notes": f"Example yaml_il run from {src_ds.name} (collection={coll_name}, box_height={box_height})",
+            "notes": f"Exported from {src_ds.name} (collection={coll_name}, scene={scene_note})",
         }
         dump_config_yaml(cfg, run_dir / "config.yaml")
 
-        last_ended_dt = run_started_dt
-        for out_ep_idx, (src_ep_idx, ep_meta) in enumerate(selected, start=1):
+        def _process_ep(out_ep_idx: int, src_ep_idx: int, ep_meta: dict[str, Any], ep_s: datetime, ep_e: datetime) -> datetime:
             ep_dir = run_dir / "episodes" / f"ep_{out_ep_idx:04d}"
             ep_dir.mkdir(parents=True, exist_ok=True)
-
             ep_row_table = ep_table.slice(src_ep_idx, 1)
-            length, static_mp4 = export_single_episode_lerobot(
+            _, static_mp4 = export_single_episode_lerobot(
                 src_ds=src_ds,
                 dst_lerobot=ep_dir / "lerobot",
-                src_ep_idx=src_ep_idx,
                 ep_row_table=ep_row_table,
                 full_data_table=data_table,
                 src_info=src_info,
-                src_stats=src_stats,
             )
-
             extract_snapshot(static_mp4, ep_dir / "snapshot" / "static_cam.png")
             write_json_atomic(ep_dir / "logs" / "source_meta.json", ep_meta)
-
-            ep_started = parse_utc(ep_meta["prehensio_labels"]["recorded_at"])
-            ep_ended = ep_started + timedelta(seconds=length / float(fps))
-            if ep_ended > last_ended_dt:
-                last_ended_dt = ep_ended
-
             ep_summary = {
                 "schema_version": SCHEMA_VERSION,
                 "run_id": run_id,
                 "episode_index": out_ep_idx,
-                "started_at": utc_iso(ep_started),
-                "ended_at": utc_iso(ep_ended),
+                "started_at": utc_iso(ep_s),
+                "ended_at": utc_iso(ep_e),
                 "outcome": ep_meta.get("outcome", "success"),
                 "stages": [],
                 "compute_ms": 0.0,
@@ -617,6 +775,14 @@ def main() -> None:
             }
             write_json_atomic(ep_dir / "episode.json", ep_summary)
             write_manifest(ep_dir, kind="episode", run_id=run_id, episode_index=out_ep_idx)
+            return ep_e
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as ex:
+            futs = [
+                ex.submit(_process_ep, out_i, src_i, meta, s_dt, e_dt)
+                for out_i, (src_i, meta, s_dt, e_dt) in enumerate(selected, start=1)
+            ]
+            last_ended_dt = max(f.result() for f in futs)
 
         run_end = {
             "schema_version": SCHEMA_VERSION,
@@ -628,11 +794,13 @@ def main() -> None:
         }
         write_json_atomic(run_dir / "run_end.json", run_end)
         write_manifest(run_dir, kind="run", run_id=run_id, episode_index=None)
-        print(f"EXPORTED: {run_dir} ({len(selected)} episodes)")
+        total_exported += len(selected)
+        print(f"EXPORTED: {args.cell_id}/{run_id} ({len(selected)} eps, part={part_id}, coll={coll_name})", flush=True)
 
+    print(f"\nExported {total_exported} episodes across {len(coll_schedule)} runs in {time.monotonic() - t_start:.1f}s.")
     print("\n=== RUNNING STRICT REV-3 VALIDATION ===")
-    validate_export(out_root)
-    print("\nALL CHECKS PASSED.")
+    n_runs, n_eps = validate_export(out_root, workers=args.workers)
+    print(f"\nALL CHECKS PASSED: {n_runs} runs, {n_eps} episodes ({time.monotonic() - t_start:.1f}s total).")
 
 
 if __name__ == "__main__":

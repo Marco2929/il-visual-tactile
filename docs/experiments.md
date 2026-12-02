@@ -149,5 +149,23 @@ flowchart TD
 * **Ergebnis-Dokumentation:**
   Vollständige Open-Loop-, Closed-Loop- und Perturbation-Tabellen in [`investigations/rtc_reactivity/rtc_reactivity_ablation_0033_0045.md`](file:///home/mm/dev/il-visual-tactile/data/rollouts/analysis/investigations/rtc_reactivity/rtc_reactivity_ablation_0033_0045.md).
 
+---
+
+### Experiment 9: FLARE & DreamVLA Future-Latent-Ablation (`0046`–`0053`, REL & ABS)
+
+* **Hypothese:**
+  Ein leichtgewichtiger, trainings-exklusiver Future-Latent-Aux-Loss im `DiTX` (Layer 6/8, block-diagonale Self-Attention-Maske, Zero Inference Overhead) auf $4 \times 4$-gepoolte DINOv3-Zukunftsfeatures (`wrist_rgb[t+Δ]`) verbessert 3D-/Z-Genauigkeit und Trajektorienstabilität gegenüber `#0033` (REL) und `#0045` (ABS). Eine schrittweise Erweiterung auf größeren Vorhersagehorizont (`offset=8 → 20`), DreamVLA Dynamic-Region Weighting ($\alpha = 2.0$) und einen isolierten Future-$\Delta z$-Geometrie-Token soll statischen Kisten-Hintergrund entkoppeln und die Z-Sicherheit weiter schärfen.
+* **Isolierte Ausbaustufen (jeweils 80 Epochen, Seed 0, `inv_ctrl_k20.zarr`, `Wrist + Δz`, $T_o = 4$):**
+  - `REL`: `0046` (`off=8`), `0048` (`off=20`), `0049` (`off=20 + Dyn`), `0050` (`off=20 + Dyn + Geom`)
+  - `ABS`: `0047` (`off=8`), `0051` (`off=20`), `0052` (`off=20 + Dyn`), `0053` (`off=20 + Dyn + Geom`)
+* **Kernergebnisse:**
+  - **Konsistenter Z- & Positionsgewinn bei `0 ms` Inferenz-Overhead (`25–28,6 ms`):** Alle 8 FLARE-Runs senken `Z MAE` (ABS: `17,6 → 14,3–14,8 mm`; REL: `13,2 → 11,7–13,1 mm`), 7/8 senken `3D Pos MAE`.
+  - **REL-Champion `0050` (`off=20 + Dyn + Geom`):** `3D Pos MAE = 28,96 mm` (`-3,34 mm` vs. `#0033`), `ckpt mse = 0.02431`, $Z_{\text{CL}} = +4,5 / -11,7\,\text{mm}$ (`WARN`).
+  - **ABS-Champion `0052` (`off=20 + Dyn`):** Beste Z-Sicherheit aller 10 Runs ($Z_{\text{CL}} = -1,0 / -10,1\,\text{mm}$, $Z_{\text{OL,min}} = -1,0\,\text{mm}$), niedrigste Streuung (`seed_std = 6,43 mm`, `CV_act = 0,274`, `WARN`).
+  - **Vorbehalt:** Feinstufen-Unterschiede liegen bei `seed=0` im Bereich `0,5–1,5 mm`, und `shuf_wrist` sinkt auf REL leicht (`1,48× → 1,27–1,31×`). Finale Validierung erfolgt im Hardware-A/B-Test (`0050` vs. `#0033`, `0052` vs. `#0045`); Variante C (Video-only-Co-Training) bleibt bis dahin zurückgestellt.
+* **Ergebnis-Dokumentation:**
+  Vollständige 2×5-Tabellen, Phasen-Breakdown, W&B-/ClearML-IDs und Analyse in [`investigations/flare_ablation/flare_dreamvla_ablation_2x5_inv_ctrl_k20.md`](file:///home/mm/dev/il-visual-tactile/data/rollouts/analysis/investigations/flare_ablation/flare_dreamvla_ablation_2x5_inv_ctrl_k20.md).
+
+
 
 

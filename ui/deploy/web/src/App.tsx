@@ -74,35 +74,62 @@ export default function App() {
     setDeployForm((prev) => ({ ...prev, ...patch }))
   }, [])
 
-  const loadConfig = useCallback(async () => {
-    try {
-      const c = await apiGet<ConfigResponse>('/api/config')
-      setConfig(c)
-      const first = c.catalog?.curated?.[0]
-      if (first) {
-        const ph = c.catalog.progress_heads.find((p) => p.name === first.progress_head)?.path
-        setDeployForm((prev) => ({
-          ...prev,
-          mode: first.mode,
-          runDir: first.run_dir,
-          ckptFile: first.ckpt_file,
-          inferenceSteps: first.inference_steps,
-          useProgress: first.use_progress,
-          progressCheckpoint: ph || prev.progressCheckpoint,
-          loggerLabel: first.default_label,
-        }))
+  const initialConfigAppliedRef = useRef(false)
+
+  const loadConfig = useCallback(
+    async (silent = false) => {
+      try {
+        const c = await apiGet<ConfigResponse>('/api/config')
+        setConfig(c)
+        if (!initialConfigAppliedRef.current) {
+          initialConfigAppliedRef.current = true
+          const first = c.catalog?.curated?.[0]
+          if (first) {
+            const ph = c.catalog.progress_heads.find((p) => p.name === first.progress_head)?.path
+            setDeployForm((prev) => ({
+              ...prev,
+              mode: first.mode,
+              runDir: first.run_dir,
+              ckptFile: first.ckpt_file,
+              inferenceSteps: first.inference_steps,
+              useProgress: first.use_progress,
+              progressCheckpoint: ph || prev.progressCheckpoint,
+              loggerLabel: first.default_label,
+            }))
+          }
+          if (c.mock_mode) {
+            setTab('dagger')
+          }
+        }
+      } catch (e) {
+        if (!silent) showToast((e as Error).message, true)
       }
-      if (c.mock_mode) {
-        setTab('dagger')
-      }
-    } catch (e) {
-      showToast((e as Error).message, true)
-    }
-  }, [showToast])
+    },
+    [showToast],
+  )
 
   useEffect(() => {
     loadConfig()
   }, [loadConfig])
+
+  // Continuously refresh model catalog in the background so newly pulled ClearML runs appear automatically
+  useEffect(() => {
+    const refreshIfVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void loadConfig(true)
+      }
+    }
+    const id = window.setInterval(refreshIfVisible, 30000)
+    window.addEventListener('focus', refreshIfVisible)
+    document.addEventListener('visibilitychange', refreshIfVisible)
+    return () => {
+      window.clearInterval(id)
+      window.removeEventListener('focus', refreshIfVisible)
+      document.removeEventListener('visibilitychange', refreshIfVisible)
+    }
+  }, [loadConfig])
+
+  const refreshConfig = useCallback(() => loadConfig(false), [loadConfig])
 
   const updatePreset = useCallback(
     async (patch: Partial<RecordingPreset>) => {
@@ -223,10 +250,10 @@ export default function App() {
               {(
                 [
                   ['live', 'Rollouts'],
-                  ['deploy', 'Deploy & Models'],
-                  ['eval', 'Model Eval'],
-                  ['record', 'Record Demos'],
-                  ['dagger', 'HG-DAgger'],
+                  ['deploy', 'Deploy'],
+                  ['eval', 'Eval'],
+                  ['record', 'Recording'],
+                  ['dagger', 'DAgger'],
                   ['label', 'Labeling'],
                   ['graphs', 'Behavior Graphs'],
                 ] as const
@@ -324,7 +351,7 @@ export default function App() {
             appState={appState}
             form={deployForm}
             onUpdateForm={updateForm}
-            onRefreshConfig={loadConfig}
+            onRefreshConfig={refreshConfig}
             policyLogs={policyLogs}
             loggerLogs={loggerLogs}
             onGoLive={() => setTab('live')}
@@ -364,7 +391,7 @@ export default function App() {
             camTick={camTick}
             logs={recorderLogs}
             onUpdatePreset={updatePreset}
-            onRefreshConfig={loadConfig}
+            onRefreshConfig={refreshConfig}
             onOpenEpisodesLabeling={() => {
               setLabelMode('episodes')
               setTab('label')
@@ -379,7 +406,7 @@ export default function App() {
             camTick={camTick}
             logs={daggerLogs}
             onUpdatePreset={updatePreset}
-            onRefreshConfig={loadConfig}
+            onRefreshConfig={refreshConfig}
             onOpenEpisodesLabeling={() => {
               setLabelMode('episodes')
               setTab('label')
@@ -393,7 +420,7 @@ export default function App() {
             defaultRolloutGroup={deployForm.loggerLabel}
             defaultCollection={appState?.preset?.collection || config?.preset?.collection}
             initialMode={labelMode}
-            onRefreshConfig={loadConfig}
+            onRefreshConfig={refreshConfig}
             onToast={showToast}
             theme={theme}
           />
