@@ -7,6 +7,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BG_DIR="${REPO_ROOT}/third_party/behavior_graphs"
 BG_PY="${BG_DIR}/.venv/bin/python"
 PORT="${BEHAVIOR_GRAPHS_PORT:-8793}"
+HOST="${BEHAVIOR_GRAPHS_HOST:-127.0.0.1}"
 
 if [[ ! -x "${BG_PY}" ]]; then
   echo "[error] Behavior Graphs venv not found at ${BG_PY}" >&2
@@ -21,11 +22,11 @@ mkdir -p "${DATA_PATH}/rollouts" "${BEHAVIOR_GRAPHS_RUNS_ROOT}"
 
 echo "[behavior-graphs] DATA_PATH=${DATA_PATH}"
 echo "[behavior-graphs] RUNS_ROOT=${BEHAVIOR_GRAPHS_RUNS_ROOT}"
-echo "[behavior-graphs] Listening on http://127.0.0.1:${PORT}"
+echo "[behavior-graphs] Listening on http://${HOST}:${PORT}"
 
 cd "${BG_DIR}"
 exec "${BG_PY}" -m streamlit run apps/demo/Home.py \
-  --server.address 127.0.0.1 \
+  --server.address "${HOST}" \
   --server.port "${PORT}" \
   --server.headless true \
   --server.enableCORS false \

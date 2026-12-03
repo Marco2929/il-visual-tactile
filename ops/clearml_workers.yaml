@@ -69,3 +69,16 @@ workers:
     min_free_mb: 10000
     max_util: 25
     budget_sec: 600
+
+  monty8:
+    label: "monty8 (IPA-UWS-803RFA3)"
+    ssh_host: monty8
+    worker_dir: /home/admin/clearml_worker
+    unit_base: prehensio-gate-monty8-gpu0
+    enabled: true
+    queue: gpu_train
+    window: "always"
+    weekend_always: true
+    min_free_mb: 10000
+    max_util: 25
+    budget_sec: 600

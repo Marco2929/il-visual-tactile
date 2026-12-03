@@ -74,7 +74,7 @@ export const LiveMonitorTab: React.FC<Props> = ({
   const cur = ros?.latest
   const sid = cur?.state_id ?? null
   const heroCls = sid !== null && HERO_CLASSES[String(sid)] ? HERO_CLASSES[String(sid)] : HERO_CLASSES.none
-  const prog = cur ? cur.progress * 100 : 0
+  const prog = (cur?.progress ?? 0) * 100
   const probs = cur?.probs ?? [0, 0, 0, 0]
   const th = cur?.gate_threshold ?? 0.75
   const cons = cur?.consecutive ?? 0
@@ -184,7 +184,7 @@ export const LiveMonitorTab: React.FC<Props> = ({
               {cur ? `${prog.toFixed(1)} %` : '-- %'}
             </div>
             <div className="text-[11px] text-white/70 tabular-mono mt-1">
-              t = {cur ? cur.dt.toFixed(1) : '0.0'}s
+              t = {(cur?.dt ?? 0).toFixed(1)}s
             </div>
           </div>
         </div>
@@ -393,7 +393,7 @@ export const LiveMonitorTab: React.FC<Props> = ({
                 <span className="text-xs text-slate-500">Δ Position [mm] · base_link → tool0</span>
               </div>
               <div className="flex flex-wrap items-center gap-2.5 text-[11px] tabular-mono">
-                {ee ? (
+                {ee && typeof ee.x === 'number' && typeof ee.y === 'number' && typeof ee.z === 'number' && typeof ee.dz === 'number' ? (
                   <>
                     <span className="inline-flex items-center gap-1 text-blue-400">
                       <span className="w-2 h-2 rounded-full bg-blue-400" />X {ee.x.toFixed(3)}m
@@ -405,7 +405,7 @@ export const LiveMonitorTab: React.FC<Props> = ({
                       <span className="w-2 h-2 rounded-full bg-emerald-400" />Z {ee.z.toFixed(3)}m ({ee.dz >= 0 ? '+' : ''}
                       {(ee.dz * 1000).toFixed(0)}mm)
                     </span>
-                    {ee.tz !== null && (
+                    {ee.tz != null && (
                       <span className="text-amber-300">⋯ TgtZ {ee.tz.toFixed(3)}m</span>
                     )}
                     <span className="px-2 py-0.5 rounded-full bg-slate-800 text-slate-300">{ee.source}</span>

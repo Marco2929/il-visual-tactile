@@ -28,6 +28,7 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import socketserver
 import struct
 import subprocess
@@ -38,11 +39,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import yaml
 
 THIS_DIR = pathlib.Path(__file__).resolve().parent
+if str(THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(THIS_DIR))
+from mdns_publisher import AvahiAliasPublisher  # noqa: E402
 REPO_ROOT = THIS_DIR.parents[1]
 WEB_DIST = THIS_DIR / "web" / "dist"
 CHECKPOINTS_YAML = THIS_DIR / "checkpoints.yaml"
@@ -1611,6 +1615,12 @@ def scan_eval_overview() -> Dict[str, Any]:
     by_run_dir, by_run_name, _ = scan_rollouts_by_model()
     archived_set = _load_archived_models()
 
+    pinned_by_dir: Dict[str, Tuple[int, Dict[str, Any]]] = {}
+    for idx, c in enumerate(catalog.get("curated") or []):
+        if not c.get("auto") and str(c.get("name") or "").startswith("[Aktiv"):
+            if c["run_dir"] not in pinned_by_dir:
+                pinned_by_dir[c["run_dir"]] = (idx, c)
+
     runs_out: List[Dict[str, Any]] = []
     for r in catalog["runs"]:
         run_host = to_host_path(r["run_dir"])
@@ -1659,6 +1669,7 @@ def scan_eval_overview() -> Dict[str, Any]:
         if real_summary is not None:
             real_summary["by_ckpt"] = by_ckpt
 
+        pin_entry = pinned_by_dir.get(r["run_dir"])
         runs_out.append({
             **r,
             "archived": r["run_dir"] in archived_set,
@@ -1667,16 +1678,21 @@ def scan_eval_overview() -> Dict[str, Any]:
             "has_report": (run_host / "eval_report.md").is_file(),
             "has_config": (run_host / ".hydra" / "config.yaml").is_file(),
             "config_details": _extract_config_details(run_host),
+            "pinned_rank": pin_entry[0] if pin_entry else None,
+            "pinned_name": pin_entry[1]["name"] if pin_entry else None,
+            "pinned_description": pin_entry[1]["description"] if pin_entry else None,
             "eval_summary": eval_summary,
             "real_rollouts": real_summary,
         })
 
-    # Sort: evaluated first (most recent eval timestamp), then runs with real rollouts, then name
+    # Sort: pinned active test-plan models first in YAML order, then evaluated, then real rollouts, then name
     def _sort_key(item: Dict[str, Any]):
+        pin_r = item.get("pinned_rank")
+        has_pin = 0 if pin_r is not None else 1
         has_ev = 0 if item["has_eval"] else 1
         has_rl = 0 if item["real_rollouts"] else 1
         ts = (item.get("eval_summary") or {}).get("evaluated_at") or (item.get("eval_summary") or {}).get("timestamp") or ""
-        return (has_ev, has_rl, "" if not ts else "0", item["run_name"])
+        return (has_pin, pin_r if pin_r is not None else 9999, has_ev, has_rl, "" if not ts else "0", item["run_name"])
 
     runs_out.sort(key=_sort_key)
     n_archived = sum(1 for x in runs_out if x["archived"])
@@ -1705,10 +1721,39 @@ def read_eval_artifact(run_dir: str, filename: str) -> Tuple[int, Dict[str, Any]
         return 500, {"ok": False, "error": f"Failed to read {filename}: {exc}"}
 
 
+def _normalize_hostname(raw: str) -> str:
+    h = (raw or "").strip().lower()
+    if not h:
+        return ""
+    if h.startswith("["):
+        end = h.find("]")
+        if end != -1:
+            h = h[1:end]
+    elif ":" in h:
+        h = h.rsplit(":", 1)[0]
+    return h.rstrip(".")
+
+
 class WorkbenchApp:
-    def __init__(self, bridge_port: int = 8791):
+    def __init__(
+        self,
+        bridge_port: int = 8791,
+        bind_host: str = "127.0.0.1",
+        allowed_hosts: Optional[Iterable[str]] = None,
+    ):
         self.session_token = secrets.token_urlsafe(24)
         self.bridge_port = bridge_port
+        self.bind_host = bind_host
+        self.allowed_hosts = {"127.0.0.1", "localhost"}
+        self._allowed_hosts_lock = threading.Lock()
+        for h in allowed_hosts or ():
+            self.add_allowed_host(h)
+        if bind_host not in ("127.0.0.1", "localhost"):
+            self.add_allowed_host(bind_host)
+            sys_host = _normalize_hostname(socket.gethostname())
+            if sys_host:
+                self.add_allowed_host(sys_host)
+                self.add_allowed_host(f"{sys_host}.local")
         self.bridge = BridgeClient(bridge_port)
         self.procs = {
             "bridge": ManagedDockerProcess("bridge"),
@@ -1726,6 +1771,19 @@ class WorkbenchApp:
         self.mock_mode: bool = False
         for slot in ("logger", "policy", "recorder", "dagger"):
             self.procs[slot]._reap_pidfile()
+
+    def add_allowed_host(self, host: str) -> None:
+        norm = _normalize_hostname(host)
+        if norm and norm != "0.0.0.0":
+            with self._allowed_hosts_lock:
+                self.allowed_hosts.add(norm)
+
+    def is_allowed_host(self, host: str) -> bool:
+        norm = _normalize_hostname(host)
+        if not norm:
+            return False
+        with self._allowed_hosts_lock:
+            return norm in self.allowed_hosts
 
     def ensure_bridge(self):
         health = self.bridge.get_json("/health", timeout=0.4)
@@ -2207,12 +2265,15 @@ def make_handler(app: WorkbenchApp):
             self._send_bytes(code, "application/json; charset=utf-8", json.dumps(obj).encode("utf-8"))
 
         def _is_localhost_req(self) -> bool:
-            host = (self.headers.get("Host") or "").split(":")[0]
-            if host not in ("127.0.0.1", "localhost"):
+            host = _normalize_hostname(self.headers.get("Host") or "")
+            if not app.is_allowed_host(host):
                 return False
             origin = self.headers.get("Origin")
             if origin:
-                if not (origin.startswith("http://127.0.0.1:") or origin.startswith("http://localhost:")):
+                parsed = urllib.parse.urlparse(origin)
+                if parsed.scheme not in ("http", "https"):
+                    return False
+                if not app.is_allowed_host(parsed.hostname or ""):
                     return False
             return True
 
@@ -2237,7 +2298,7 @@ def make_handler(app: WorkbenchApp):
 
             if path == "/api/session":
                 if not self._is_localhost_req():
-                    self._send_json(403, {"ok": False, "error": "Localhost only"})
+                    self._send_json(403, {"ok": False, "error": "Forbidden host/origin"})
                     return
                 self._send_json(200, {"ok": True, "token": app.session_token})
                 return
@@ -2263,11 +2324,13 @@ def make_handler(app: WorkbenchApp):
                 ros = app.bridge.get_json("/state") or {"ok": False, "cameras": {"wrist": {"source": "OFFLINE"}, "front": {"source": "OFFLINE"}}}
                 rec_status = el.read_recorder_status()
                 dagger_telem = el.read_json(MOCK_DAGGER_TELEMETRY, None)
+                if dagger_telem and time.time() - float(dagger_telem.get("t") or 0) > 10.0:
+                    dagger_telem = None  # stale file from an old mock run
                 if dagger_telem and not ros.get("ok"):
                     ros = {
                         "ok": True,
                         "mock_local": True,
-                        "latest": {"progress": dagger_telem.get("progress"), "state_name": dagger_telem.get("state_name")},
+                        "latest": {"progress": float(dagger_telem.get("progress") or 0.0), "state_id": dagger_telem.get("state_id"), "state_name": dagger_telem.get("state_name"), "dt": 0.0},
                         "ee_latest": {"z": dagger_telem.get("ee_z")},
                         "gate": {"status": dagger_telem.get("gate_status", "idle"), "detail": dagger_telem.get("gate_detail", "")},
                         "cameras": {
@@ -2644,9 +2707,25 @@ def main():
     ap.add_argument("--mock", action="store_true", help="Auto-start looping Episode 275 mock stream on launch")
     ap.add_argument("--mock-episode", type=int, default=275, help="Episode index for --mock (default: 275)")
     ap.add_argument("--open-browser", action="store_true", help="Open Chrome --app window on startup")
+    ap.add_argument("--allowed-hosts", default="", help="Comma-separated extra allowed Host/Origin hostnames")
+    ap.add_argument("--mdns-host", default="", help="Optional .local mDNS hostname to publish via Avahi (e.g. operate.local)")
+    ap.add_argument("--mdns-iface", default="", help="Network interface for mDNS publishing (e.g. enp5s0)")
+    ap.add_argument("--mdns-ip", default="", help="Optional explicit IPv4 override for mDNS publishing")
     args = ap.parse_args()
 
-    app = WorkbenchApp(bridge_port=args.bridge_port)
+    extra_hosts = [h.strip() for h in args.allowed_hosts.split(",") if h.strip()]
+    if args.mdns_host.strip():
+        mdns_h = args.mdns_host.strip().lower().rstrip(".")
+        if not mdns_h.endswith(".local"):
+            mdns_h = f"{mdns_h}.local"
+        extra_hosts.append(mdns_h)
+    if args.mdns_ip.strip():
+        extra_hosts.append(args.mdns_ip.strip())
+
+    if args.host not in ("127.0.0.1", "localhost"):
+        os.environ.setdefault("BEHAVIOR_GRAPHS_HOST", "0.0.0.0")
+
+    app = WorkbenchApp(bridge_port=args.bridge_port, bind_host=args.host, allowed_hosts=extra_hosts)
     app.mock_mode = bool(args.mock)
     if not args.no_bridge and not args.mock:
         app.ensure_bridge()
@@ -2687,8 +2766,24 @@ def main():
     if srv is None:
         raise SystemExit(f"Could not bind ports {args.port}..{args.port + 9}")
 
-    url = f"http://{args.host}:{actual_port}"
-    print(f"[Operate] Ready on {url} (bridge port={args.bridge_port}, container={CONTAINER_NAME})", flush=True)
+    mdns: Optional[AvahiAliasPublisher] = None
+    if args.mdns_host.strip():
+        mdns = AvahiAliasPublisher(
+            hostname=args.mdns_host.strip(),
+            port=actual_port,
+            iface=args.mdns_iface.strip() or None,
+            ip_override=args.mdns_ip.strip() or None,
+            on_ip_change=app.add_allowed_host,
+        )
+        published_ip = mdns.start()
+        if published_ip:
+            app.add_allowed_host(published_ip)
+
+    url = f"http://{mdns.hostname}:{actual_port}" if mdns is not None else f"http://{args.host}:{actual_port}"
+    print(
+        f"[Operate] Ready on {url} (bind={args.host}:{actual_port}, bridge port={args.bridge_port}, container={CONTAINER_NAME})",
+        flush=True,
+    )
     print(f"[Operate] App mode hint: google-chrome --app={url}", flush=True)
 
     if args.open_browser:
@@ -2706,6 +2801,8 @@ def main():
     except KeyboardInterrupt:
         print("\n[Operate] Shutting down...", flush=True)
     finally:
+        if mdns is not None:
+            mdns.stop()
         srv.shutdown()
         app.shutdown()
 

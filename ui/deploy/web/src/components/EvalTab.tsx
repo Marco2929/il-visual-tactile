@@ -1477,6 +1477,7 @@ export const EvalTab: React.FC<Props> = ({ theme, initialRunDir, onUseInDeploy, 
                     ? `${Math.round(real.success_rate * 100)}%`
                     : null
                 const isBusyArchive = togglingArchiveDir === r.run_dir
+                const pinTag = r.pinned_name?.match(/^\[Aktiv\s*·\s*([^\]]+)\]/)?.[1] ?? null
 
                 return (
                   <div
@@ -1490,7 +1491,7 @@ export const EvalTab: React.FC<Props> = ({ theme, initialRunDir, onUseInDeploy, 
                         setSelectedRunDir(r.run_dir)
                       }
                     }}
-                    title={r.run_name}
+                    title={r.pinned_description || r.run_name}
                     className={`w-full text-left p-2.5 rounded-xl border transition cursor-pointer ${
                       active
                         ? 'bg-sky-950/50 border-sky-500 shadow-[0_0_0_1px_rgba(56,189,248,0.35)]'
@@ -1506,6 +1507,11 @@ export const EvalTab: React.FC<Props> = ({ theme, initialRunDir, onUseInDeploy, 
 
                     <div className="flex flex-wrap items-center justify-between gap-1 mt-1.5">
                       <div className="flex flex-wrap items-center gap-1">
+                        {pinTag && (
+                          <span className="px-1.5 py-0.5 rounded text-[9.5px] font-extrabold border bg-sky-950/80 border-sky-600/70 text-sky-300">
+                            {pinTag}
+                          </span>
+                        )}
                         {at && (
                           <span className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold border ${atBadge.cls}`}>
                             {atBadge.label}
@@ -1670,6 +1676,15 @@ export const EvalTab: React.FC<Props> = ({ theme, initialRunDir, onUseInDeploy, 
                 </button>
               </div>
             </div>
+
+            {selectedRun.pinned_description && (
+              <div className="bg-sky-950/35 border border-sky-700/60 rounded-xl px-3.5 py-2.5 text-xs text-sky-100 leading-relaxed">
+                <span className="font-extrabold text-sky-300 mr-1.5">
+                  {selectedRun.pinned_name?.match(/^\[([^\]]+)\]/)?.[1] ?? 'Test-Plan'}:
+                </span>
+                {selectedRun.pinned_description}
+              </div>
+            )}
 
             {/* Training Configuration Card */}
             {selectedRun.config_details && (() => {

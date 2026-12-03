@@ -376,6 +376,9 @@ export interface EvalOverviewRun extends DiscoveredRun {
   has_report: boolean
   has_config?: boolean
   config_details?: EvalConfigDetails | null
+  pinned_rank?: number | null
+  pinned_name?: string | null
+  pinned_description?: string | null
   eval_summary: EvalSummary | null
   real_rollouts: RealRolloutAggregate | null
 }

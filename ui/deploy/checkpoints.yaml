@@ -1,6 +1,6 @@
 # Curated Checkpoints & Progress Heads for the Stage 3 & 4 Deployment Workbench.
-# Aktualisiert am 2026-11-30:
-#   1. Aktiv     — Gepinnte Top-Kandidaten (inv_ctrl_k20, 2×4 Ablation + Baseline)
+# Aktualisiert am 2026-12-03:
+#   1. Aktiv     — Geordneter Hardware-Testplan (Stufe 1: A/B → Stufe 2: RTC auf Sieger → Stufe 3: Perception-Ablation)
 #   2. Auto      — Neue evaluierte lokale & ClearML-Runs werden automatisch durch server.py ergänzt!
 #   3. Baselines — State+1-Baselines (foil_lifting_box.zarr) & Fehler-Referenzen (0015/0022)
 #   4. Alt       — Historische Rollout-Referenzen (foil_lifting_wrist_tesollo.zarr)
@@ -13,10 +13,10 @@ defaults:
 
 checkpoints:
   # =========================================================================
-  # AKTIV — TOP-KANDIDATEN (306 Ep., inv_ctrl_k20)
+  # AKTIV — HARDWARE-TESTPLAN (Stufe 1: A/B → Stufe 2: RTC → Stufe 3: Perception)
   # =========================================================================
   - id: 0033_rel_wrist_hdelta_to4_inv_ctrl_k20
-    name: "[Aktiv · #1 REL] 0033 · Relativ · Wrist + ΔZ · To=4 (Ep 70)"
+    name: "[Aktiv · 1.1 A/B REL-Base] #0033 · REL · Wrist + ΔZ · To=4 (Ep 70)"
     mode: deploy_relative
     run_dir: /ros2_ws/data/training/models/ablation/abl_rel_wrist_height_delta_to4-ablation/abl_rel_wrist_height_delta_to4-0033_rel_wrist_height_delta_to4_inv_ctrl_k20_seed0
     ckpt_file: epoch=0070-val_action_mse=0.028093
@@ -24,10 +24,21 @@ checkpoints:
     inference_steps: 10
     use_progress: true
     progress_head: prg_0008_mt_sqrt_inv
-    description: "2×4 Ablation Sieger (REL) | Input: Wrist-RGB + ΔZ, To=4, Wrist-Aug | Pos 32.3 mm, Z 13.2 mm, Z_CL +5.6/-11.2 mm, 27 ms (WARN, 0 WS-Verletzungen)."
+    description: "WARUM TESTEN (Stufe 1.1 — A/B Baseline REL): Haupt-Referenz für REL (Wrist+ΔZ, To=4, mit Aug) gegen #0050 (FLARE) und #0045 (ABS). Auf dem Stufe-1-Sieger folgt danach Stufe 2 (RTC/Reaktivität: Default 20/18/β=10 vs. Mid-Reactive 24/10/β=6) | Offline: Pos 32.3 mm, Z 13.2 mm, Z_CL +5.6/-11.2 mm, 27 ms (WARN)."
+
+  - id: 0050_rel_hdelta_to4_flare_off20_dyn_geom
+    name: "[Aktiv · 1.2 A/B REL-FLARE] #0050 · REL · Wrist + ΔZ · FLARE off20+Dyn+Geom (Ep 60)"
+    mode: deploy_relative
+    run_dir: /ros2_ws/data/training/models/clearml/0050_rel_hdelta_to4_flare_off20_dyn_geom-8fa11744
+    ckpt_file: epoch=0060-val_action_mse=0.024306
+    default_label: 0050_rel_flare_off20_dyn_geom_e60
+    inference_steps: 10
+    use_progress: true
+    progress_head: prg_0008_mt_sqrt_inv
+    description: "WARUM TESTEN (Stufe 1.2 — A/B FLARE-Sieger REL): Direkter Herausforderer gegen #0033. Prüft, ob FLARE + DreamVLA (off=20, Dyn-Weighting + Future-ΔZ-Token: -3.3 mm Pos-MAE, Z_CL Median +4.5 mm, 0 ms Overhead) am Roboter präziser eintaucht & greift | Offline: Pos 28.96 mm, Z 12.7 mm, Z_CL +4.5/-11.7 mm, 27.4 ms (WARN)."
 
   - id: 0045_abs_wrist_hdelta_to4_inv_ctrl_k20
-    name: "[Aktiv · #1 ABS] 0045 · Absolut · Wrist + ΔZ · To=4 (Ep 50)"
+    name: "[Aktiv · 1.3 A/B ABS-Base] #0045 · ABS · Wrist + ΔZ · To=4 (Ep 50)"
     mode: deploy
     run_dir: /ros2_ws/data/training/models/ablation/abl_abs_wrist_height_delta_to4-ablation/abl_abs_wrist_height_delta_to4-0045_ab_abs_hdelta_to4_statedrop0_seed0
     ckpt_file: epoch=0050-val_action_mse=0.028359
@@ -35,10 +46,21 @@ checkpoints:
     inference_steps: 10
     use_progress: true
     progress_head: prg_0008_mt_sqrt_inv
-    description: "2×4 Ablation Sieger (ABS, state_mlp_dropout=0.0) | Input: Wrist-RGB + ΔZ, To=4, Wrist-Aug | Pos 34.5 mm, Z_CL +5.7/-12.4 mm, CV 0.245, 27 ms (WARN, 0 WS-Verletzungen)."
+    description: "WARUM TESTEN (Stufe 1.3 — A/B Baseline ABS): Haupt-Referenz für ABS (Wrist+ΔZ, To=4, state_mlp_drop=0.0). Klärt REL (#0033) vs. ABS (#0045) bei identischer Sensorik und dient als Baseline gegen #0052 | Offline: Pos 34.5 mm, Z 17.6 mm, Z_CL +5.7/-12.4 mm, CV 0.245, 25 ms (WARN)."
+
+  - id: 0052_abs_hdelta_to4_flare_off20_dyn
+    name: "[Aktiv · 1.4 A/B ABS-FLARE] #0052 · ABS · Wrist + ΔZ · FLARE off20+Dyn (Ep 70)"
+    mode: deploy
+    run_dir: /ros2_ws/data/training/models/clearml/0052_abs_hdelta_to4_flare_off20_dyn-f6cef53b
+    ckpt_file: epoch=0070-val_action_mse=0.028748
+    default_label: 0052_abs_flare_off20_dyn_e70
+    inference_steps: 10
+    use_progress: true
+    progress_head: prg_0008_mt_sqrt_inv
+    description: "WARUM TESTEN (Stufe 1.4 — A/B FLARE-Sieger ABS): Direkter Herausforderer gegen #0045. Prüft, ob der ABS-FLARE-Sieger (-2.8 mm Z-MAE, beste Z-Sicherheit aller Runs -1.0/-10.1 mm, kleinste Streuung 6.43 mm) die stabilste Z-Höhe ohne Bodenkontakt liefert | Offline: Pos 33.3 mm, Z 14.8 mm, Z_CL -1.0/-10.1 mm, 28.6 ms (WARN)."
 
   - id: 0032_abs_wrist_pc_inv_ctrl_k20
-    name: "[Aktiv · PASS] 0032 · Absolut · Wrist + Top-PC · To=2 (Ep 70)"
+    name: "[Aktiv · 3.1 Ablation PC-ABS] #0032 · ABS · Wrist + Top-PC · To=2 (Ep 70)"
     mode: deploy
     run_dir: /ros2_ws/data/training/models/foil_lifting_wrist_recorded_action-maniflow_multimodal_policy-0032_abs_wrist_pc_inv_ctrl_k20_seed0
     ckpt_file: epoch=0070-val_action_mse=0.034186
@@ -46,18 +68,40 @@ checkpoints:
     inference_steps: 10
     use_progress: true
     progress_head: prg_0008_mt_sqrt_inv
-    description: "Inv-Ctrl Baseline (PASS) | Input: Top-PC + Wrist-RGB, To=2 | Pos 33.9 mm, Z_CL -3.3 mm, SeamJump 1.2 mm, 0 WS-Verletzungen."
+    description: "WARUM TESTEN (Stufe 3.1 — Perception-Ablation Top-PC ABS): Bester Stand für ABS Wrist + 3D-PointCloud (To=2, einziger PASS-Run). Prüft gegen #0045/#0052, ob der schnelle 1D-Höhenskalar ΔZ (27 ms) die volle 3D-Punktwolke (41 ms) am Roboter ersetzt | Offline: Pos 33.9 mm, Z_CL -3.3/-5.9 mm, 41 ms (PASS)."
 
-  - id: 0043_rel_wrist_hdelta_to4_noaug
-    name: "[Aktiv · A/B no-aug] 0043 · Relativ · Wrist + ΔZ · ohne Aug (Ep 70)"
+  - id: 0035_rel_wrist_pc_to4_inv_ctrl_k20
+    name: "[Aktiv · 3.2 Ablation PC-REL] #0035 · REL · Wrist + Top-PC · To=4 (Ep 70)"
     mode: deploy_relative
-    run_dir: /ros2_ws/data/training/models/ablation/abl_rel_wrist_height_delta_to4-ablation/abl_rel_wrist_height_delta_to4-0043_ab_rel_hdelta_to4_noaug_seed0
-    ckpt_file: epoch=0070-val_action_mse=0.028115
-    default_label: 0043_rel_wrist_hdelta_to4_noaug_e70
+    run_dir: /ros2_ws/data/training/models/ablation/abl_rel_wrist_pc-ablation/abl_rel_wrist_pc-0035_rel_wrist_pc_to4_inv_ctrl_k20_seed0
+    ckpt_file: epoch=0070-val_action_mse=0.028533
+    default_label: 0035_rel_wrist_pc_to4_e70
     inference_steps: 10
     use_progress: true
     progress_head: prg_0008_mt_sqrt_inv
-    description: "A/B-Vergleich gegen #0033 ohne Wrist-Augmentation | Niedrigster Pos-MAE (29.5 mm), aber Z_CL -15.6 mm (FAIL -> Aug schützt vor Boden-Overshoot)."
+    description: "WARUM TESTEN (Stufe 3.2 — Perception-Ablation Top-PC REL): Bester Stand für REL Wrist + 3D-PointCloud (To=4). Prüft auf REL direkt 3D-PointCloud (#0035) gegen 1D-ΔZ (#0033/#0050) | Offline: Pos 33.9 mm, Z 16.0 mm, Std 5.3 mm, Z_CL +6.7/-19.1 mm (FAIL offline — Vorsicht am Stop-Gate)."
+
+  - id: 0039_rel_wrist_only_to4_inv_ctrl_k20
+    name: "[Aktiv · 3.3 Ablation Wrist-REL] #0039 · REL · Wrist only · To=4 (Ep 70)"
+    mode: deploy_relative
+    run_dir: /ros2_ws/data/training/models/ablation/abl_rel_wrist-ablation/abl_rel_wrist-0039_rel_wrist_only_to4_inv_ctrl_k20_seed0
+    ckpt_file: epoch=0070-val_action_mse=0.027118
+    default_label: 0039_rel_wrist_only_to4_e70
+    inference_steps: 10
+    use_progress: true
+    progress_head: prg_0008_mt_sqrt_inv
+    description: "WARUM TESTEN (Stufe 3.3 — Perception-Ablation Wrist-Only REL): ⚠️ Negativ-Kontrolle ohne Höhen-/3D-Sensor (Finger auf ESC!). Beweist gegen #0033 (ΔZ) und #0035 (Top-PC), dass reines 2D-Wrist-RGB die Z-Höhe über der reflektierenden Folie nicht sicher hält | Offline: Pos 31.1 mm, Z_CL +1.3/-20.3 mm (FAIL)."
+
+  - id: 0040_abs_wrist_only_to4_inv_ctrl_k20
+    name: "[Aktiv · 3.4 Ablation Wrist-ABS] #0040 · ABS · Wrist only · To=4 (Ep 40)"
+    mode: deploy
+    run_dir: /ros2_ws/data/training/models/ablation/abl_abs_wrist-ablation/abl_abs_wrist-0040_abs_wrist_only_to4_inv_ctrl_k20_seed0
+    ckpt_file: epoch=0040-val_action_mse=0.027168
+    default_label: 0040_abs_wrist_only_to4_e40
+    inference_steps: 10
+    use_progress: true
+    progress_head: prg_0008_mt_sqrt_inv
+    description: "WARUM TESTEN (Stufe 3.4 — Perception-Ablation Wrist-Only ABS): ⚠️ Negativ-Kontrolle ohne Höhen-/3D-Sensor auf ABS (Finger auf ESC!). Beweist gegen #0045 (ΔZ) und #0032 (Top-PC), dass ohne explizite Höheninfo Boden-Overshoot auftritt | Offline: Pos 34.4 mm, Z_CL +12.4/-23.0 mm (FAIL)."
 
   # =========================================================================
   # BASELINES — STATE+1 (foil_lifting_box.zarr) & FEHLER-REFERENZEN (0015/0022)
