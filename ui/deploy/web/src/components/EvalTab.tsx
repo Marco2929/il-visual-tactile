@@ -1151,16 +1151,76 @@ export const EvalTab: React.FC<Props> = ({ theme, initialRunDir, onUseInDeploy, 
   const [rawConfigText, setRawConfigText] = useState<string | null>(null)
   const [rawConfigLoading, setRawConfigLoading] = useState(false)
 
+  interface LeaderboardCond {
+    condition: string
+    success: number
+    partial: number
+    fail: number
+    total: number
+    rate_pct: number
+  }
+  interface LeaderboardRow {
+    rank: number
+    model: string
+    short: string
+    dataset: string
+    space: string
+    sensors: string
+    macro_success_pct: number | null
+    raw_success_pct: number | null
+    n_conditions: number
+    n_judged: number
+    n_success: number
+    n_partial: number
+    n_fail: number
+    n_unlabelled: number
+    avg_dur_normal_s: number | null
+    avg_dur_retry_s: number | null
+    top_failures: string[]
+    conditions: LeaderboardCond[]
+  }
+  interface LeaderboardResponse {
+    ok: boolean
+    since: string
+    total_judged: number
+    rows: LeaderboardRow[]
+  }
+  const [lbScope, setLbScope] = useState<'today' | 'all'>('today')
+  const [lbOpen, setLbOpen] = useState(true)
+  const [leaderboard, setLeaderboard] = useState<LeaderboardResponse | null>(null)
+  const [lbLoading, setLbLoading] = useState(false)
+  const [lbUpdatedAt, setLbUpdatedAt] = useState<string | null>(null)
+  const lbScopeRef = useRef(lbScope)
+  lbScopeRef.current = lbScope
+
   const [evalLogs, setEvalLogs] = useState<Array<{ id: number; t: number; line: string }>>([])
   const [showLogs, setShowLogs] = useState(false)
   const [startingEval, setStartingEval] = useState(false)
   const evalSeqRef = useRef(0)
   const prevRunningRef = useRef(false)
 
+  const loadLeaderboard = useCallback(async (scope: 'today' | 'all') => {
+    setLbLoading(true)
+    try {
+      const d = new Date()
+      const todayStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+      const q = scope === 'today' ? `?since=${todayStr}` : '?since=all'
+      const res = await apiGet<LeaderboardResponse>(`/api/eval/leaderboard${q}&_t=${Date.now()}`)
+      setLeaderboard(res)
+      setLbUpdatedAt(new Date().toLocaleTimeString('de-DE', { hour12: false }))
+    } catch {
+    } finally {
+      setLbLoading(false)
+    }
+  }, [])
+
   const loadOverview = useCallback(
     async (silent = false) => {
       try {
-        const res = await apiGet<EvalOverviewResponse>('/api/eval/overview')
+        const [res] = await Promise.all([
+          apiGet<EvalOverviewResponse>('/api/eval/overview'),
+          loadLeaderboard(lbScopeRef.current),
+        ])
         setOverview(res)
         setSelectedRunDir((prev) => {
           if (prev && res.runs.some((r) => r.run_dir === prev)) return prev
@@ -1173,12 +1233,30 @@ export const EvalTab: React.FC<Props> = ({ theme, initialRunDir, onUseInDeploy, 
         setLoading(false)
       }
     },
-    [onToast],
+    [onToast, loadLeaderboard],
   )
 
   useEffect(() => {
     loadOverview()
   }, [loadOverview])
+
+  // Fast, dedicated leaderboard auto-refresh (decoupled from heavy /api/eval/overview)
+  useEffect(() => {
+    void loadLeaderboard(lbScope)
+    const refreshLb = () => {
+      if (document.visibilityState === 'visible') {
+        void loadLeaderboard(lbScope)
+      }
+    }
+    const id = window.setInterval(refreshLb, 8000)
+    window.addEventListener('focus', refreshLb)
+    document.addEventListener('visibilitychange', refreshLb)
+    return () => {
+      window.clearInterval(id)
+      window.removeEventListener('focus', refreshLb)
+      document.removeEventListener('visibilitychange', refreshLb)
+    }
+  }, [lbScope, loadLeaderboard])
 
   useEffect(() => {
     if (initialRunDir) {
@@ -1369,7 +1447,185 @@ export const EvalTab: React.FC<Props> = ({ theme, initialRunDir, onUseInDeploy, 
   const selActionType = selectedRun ? runActionType(selectedRun) : null
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+    <div className="space-y-4">
+      {/* HARDWARE ROLLOUT LEADERBOARD (Condition-Balanced Macro-Success) */}
+      <div className="bg-[#131c31] rounded-2xl border border-[#23324d] p-4 shadow-lg">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <h2 className="text-sm font-bold text-slate-100">
+              Hardware Leaderboard (Makro-Success pro Bedingung)
+            </h2>
+            <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-800 border border-slate-700 text-slate-300 tabular-mono">
+              {leaderboard?.total_judged ?? 0} judged runs
+            </span>
+            {lbUpdatedAt && (
+              <span className="text-[11px] text-slate-400 tabular-mono">
+                Stand {lbUpdatedAt}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1 bg-[#0b1120] p-0.5 rounded-lg border border-slate-800">
+              <button
+                type="button"
+                onClick={() => setLbScope('today')}
+                className={`px-2 py-1 text-[11px] font-bold rounded-md cursor-pointer transition ${
+                  lbScope === 'today' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                Heute
+              </button>
+              <button
+                type="button"
+                onClick={() => setLbScope('all')}
+                className={`px-2 py-1 text-[11px] font-bold rounded-md cursor-pointer transition ${
+                  lbScope === 'all' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                Alle
+              </button>
+            </div>
+            <button
+              type="button"
+              disabled={lbLoading}
+              onClick={() => void loadLeaderboard(lbScope)}
+              className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 border border-slate-700 cursor-pointer"
+              title="Leaderboard sofort neu laden"
+            >
+              {lbLoading ? '↻ Lädt…' : '↻ Refresh'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setLbOpen((v) => !v)}
+              className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 cursor-pointer"
+            >
+              {lbOpen ? 'Einklappen' : 'Aufklappen'}
+            </button>
+          </div>
+        </div>
+
+        {lbOpen && (
+          <div className="mt-3 overflow-x-auto">
+            {!leaderboard || leaderboard.rows.length === 0 ? (
+              <p className="text-xs text-slate-400 py-2">Noch keine gelabelten Rollouts im gewählten Zeitraum.</p>
+            ) : (
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-slate-800 text-[10px] uppercase tracking-wider text-slate-400">
+                    <th className="py-1.5 pr-2">#</th>
+                    <th className="py-1.5 pr-3">Modell &amp; Config</th>
+                    <th className="py-1.5 pr-3 text-right">Makro-Success</th>
+                    <th className="py-1.5 pr-3 text-right">Raw</th>
+                    <th className="py-1.5 pr-3 text-right">Dauer (N / R)</th>
+                    <th className="py-1.5 pr-3">Fehlermodi</th>
+                    <th className="py-1.5">Bedingungen (Szene · Pos · Modus)</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {leaderboard.rows.map((row) => {
+                    const pct = row.macro_success_pct
+                    const rankCls =
+                      row.rank === 1
+                        ? 'bg-amber-500/20 text-amber-300 border-amber-500/50'
+                        : row.rank === 2
+                          ? 'bg-slate-400/20 text-slate-200 border-slate-400/50'
+                          : row.rank === 3
+                            ? 'bg-orange-700/25 text-orange-300 border-orange-600/50'
+                            : 'bg-slate-800 text-slate-400 border-slate-700'
+                    const pctCls =
+                      pct === null
+                        ? 'text-slate-400'
+                        : pct >= 90
+                          ? 'text-emerald-400'
+                          : pct >= 70
+                            ? 'text-amber-300'
+                            : 'text-rose-400'
+                    return (
+                      <tr key={row.model} className="hover:bg-slate-800/35">
+                        <td className="py-2 pr-2 align-top">
+                          <span className={`inline-block px-1.5 py-0.5 rounded border text-[11px] font-bold tabular-mono ${rankCls}`}>
+                            #{row.rank}
+                          </span>
+                        </td>
+                        <td className="py-2 pr-3 align-top">
+                          <div className="font-bold text-slate-100">{row.short}</div>
+                          <div className="text-[11px] text-slate-400">
+                            {row.dataset} · {row.space} · {row.sensors}
+                          </div>
+                        </td>
+                        <td className="py-2 pr-3 text-right align-top tabular-mono">
+                          <span className={`text-sm font-extrabold ${pctCls}`}>
+                            {pct !== null ? `${pct.toFixed(1)}%` : '—'}
+                          </span>
+                          <div className="text-[10px] text-slate-500">{row.n_conditions} Bed.</div>
+                        </td>
+                        <td className="py-2 pr-3 text-right align-top tabular-mono text-slate-300">
+                          {row.n_success}/{row.n_judged}
+                          {row.n_partial > 0 && <span className="text-amber-400"> (+{row.n_partial}p)</span>}
+                          {row.n_unlabelled > 0 && (
+                            <div className="text-[10px] text-amber-300">{row.n_unlabelled} unlab.</div>
+                          )}
+                        </td>
+                        <td className="py-2 pr-3 text-right align-top tabular-mono text-slate-300">
+                          {row.avg_dur_normal_s !== null ? `${row.avg_dur_normal_s}s` : '—'} /{' '}
+                          {row.avg_dur_retry_s !== null ? `${row.avg_dur_retry_s}s` : '—'}
+                        </td>
+                        <td className="py-2 pr-3 align-top">
+                          {row.top_failures.length > 0 ? (
+                            <div className="flex flex-wrap gap-1">
+                              {row.top_failures.map((f) => (
+                                <span
+                                  key={f}
+                                  className="px-1.5 py-0.5 rounded bg-rose-950/70 border border-rose-700/50 text-rose-200 text-[10px] font-mono"
+                                >
+                                  {f}
+                                </span>
+                              ))}
+                            </div>
+                          ) : (
+                            <span className="text-[11px] text-emerald-400/80">keine</span>
+                          )}
+                        </td>
+                        <td className="py-2 align-top">
+                          <div className="flex flex-wrap gap-1">
+                            {row.conditions.map((c) => {
+                              const cCls =
+                                c.rate_pct >= 90
+                                  ? 'bg-emerald-950/70 border-emerald-700/60 text-emerald-200'
+                                  : c.rate_pct >= 50
+                                    ? 'bg-amber-950/70 border-amber-700/60 text-amber-200'
+                                    : 'bg-rose-950/70 border-rose-700/60 text-rose-200'
+                              const shortCond = c.condition
+                                .replace('/a_saeule', ' AS')
+                                .replace('/b_saeule', ' BS')
+                                .replace('/heckleuchte', ' HL')
+                                .replace(' · L', ' L')
+                                .replace(' · P', ' P')
+                                .replace(' · Normal', ' N')
+                                .replace(' · Retry', ' R')
+                              return (
+                                <span
+                                  key={c.condition}
+                                  title={`${c.condition}: ${c.success}/${c.total} (${c.rate_pct}%)`}
+                                  className={`px-1.5 py-0.5 rounded border text-[10px] tabular-mono ${cCls}`}
+                                >
+                                  {shortCond}: {c.success}/{c.total}
+                                </span>
+                              )
+                            })}
+                          </div>
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            )}
+          </div>
+        )}
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
       {/* LEFT SIDEBAR: Model Selector */}
       <aside className="lg:col-span-3 space-y-3">
         <div className="bg-[#131c31] rounded-2xl border border-[#23324d] p-3.5 shadow-lg space-y-3">
@@ -2091,6 +2347,7 @@ export const EvalTab: React.FC<Props> = ({ theme, initialRunDir, onUseInDeploy, 
           </>
         )}
       </section>
+      </div>
     </div>
   )
 }

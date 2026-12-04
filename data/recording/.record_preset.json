@@ -1,9 +1,9 @@
 {
   "collection": "folien_mitte_a_saeule",
-  "boxhoehe": "mitte",
+  "boxhoehe": "unten",
   "bauteil": "b_saeule",
   "position": "P1",
-  "folienlage": "L2",
-  "notes": "Pallet nominal height",
-  "updated_at": "2026-12-03T18:46:26+00:00"
+  "folienlage": "L3",
+  "notes": "Hoehengeneralsierungs Test. Unten+ein Layer B-Saeule",
+  "updated_at": "2026-12-04T19:01:09+00:00"
 }

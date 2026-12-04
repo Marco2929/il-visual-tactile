@@ -178,6 +178,38 @@ export const ConditionBar: React.FC<Props> = ({
                 {l.code}
               </button>
             ))}
+            <span className="text-slate-600 px-0.5">|</span>
+            {(() => {
+              const isRetry = (preset?.notes ?? '').trim().toLowerCase() === 'retry'
+              return (
+                <>
+                  <button
+                    type="button"
+                    title="Normaler Rollout (setzt Notes leer)"
+                    onClick={() => onChange({ notes: '' })}
+                    className={`px-2 py-1 rounded-lg text-xs font-bold border transition cursor-pointer ${
+                      !isRetry
+                        ? 'bg-emerald-600 border-emerald-400 text-white'
+                        : 'bg-[#0b1120] border-slate-700 text-slate-300 hover:border-slate-500'
+                    }`}
+                  >
+                    Normal
+                  </button>
+                  <button
+                    type="button"
+                    title="Retry-Rollout (setzt Notes = 'Retry')"
+                    onClick={() => onChange({ notes: 'Retry' })}
+                    className={`px-2 py-1 rounded-lg text-xs font-bold border transition cursor-pointer ${
+                      isRetry
+                        ? 'bg-amber-600 border-amber-400 text-white shadow-[0_0_10px_rgba(245,158,11,0.4)]'
+                        : 'bg-[#0b1120] border-slate-700 text-slate-300 hover:border-slate-500'
+                    }`}
+                  >
+                    Retry
+                  </button>
+                </>
+              )
+            })()}
           </div>
         </div>
       </div>

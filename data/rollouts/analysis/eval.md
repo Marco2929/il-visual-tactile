@@ -52,43 +52,44 @@ python3 data/rollouts/tools/compare_foil_height.py
 
 ---
 
-## 4. Evaluierungs-Matrix & Test-Katalog
+## 4. Evaluierungs-Matrix & Test-Katalog *(Stand: 2026-12-04)*
 
-### 2-Tier Evaluierungs-Strategie
-* **Tier 1 (Grobscreening, $N=1$ Run pro Bedingung, ~15–20 min pro Modell):**
-  * Schnelle Validierung aller Checkpoints über den Test-Katalog mit $N=1$.
-  * Ziel: Schnelle Ausmusterung von Modellen mit grundlegenden Fehlern (z. B. Drift, kein Greifimpuls, Verfehlen der Box).
-* **Tier 2 (Tiefen-Benchmark, $N=3$ Runs pro Bedingung, ~45–60 min pro Modell):**
-  * Vertiefte statistische Absicherung nur für die vielversprechendsten Kandidaten (Success Rate $0/3, 1/3, 2/3, 3/3$).
-  * Ziel: Belastbare Zahlen für Auswertung/Publikation und Ermittlung von Robustheit gegen Störungen und Reaktivität.
+### 3-Tier Evaluierungs-Strategie
+* **Tier 0 (Kurzcheck, ~3–5 Runs, ~5 min):**
+  * Nur für Negativ-Kontrollen / schnellen Ausschluss-Check („crasht oder driftet das Modell?“).
+* **Tier 1 (Grobscreening, $N=1$ Run pro Bedingung, ~10–12 Runs, ~15 min):**
+  * Schnelle Validierung über die relevanten Paletten-/Startpositionen + 1× Störung/Retry.
+  * Ziel: Belastbarer Erstvergleich und sauberes Aussortieren schwächerer Modelle.
+* **Tier 2 (Tiefen-Benchmark, $N=3$ Runs pro Bedingung, ~30–36 Runs, ~45–60 min):**
+  * Nur für die **1–2 Finalisten** (Success Rate $0/3, 1/3, 2/3, 3/3$, Tempo, Robustheit & Reaktivität).
 
-#### Modell-Zuordnung (Tier 1 vs. Tier 2)
+*(Hinweis zum Setup: Für die Policy zählen physisch die Paletten-/Folienhöhe, die Folienlage `L1–L3` und die Startposition `P1..P5`, nicht die reine Text-Bezeichnung im Preset.)*
 
-| Checkpoint | Aktionsraum | Sensoren / Features | Tier | Testumfang | Primäre Forschungsfrage |
+#### Modell-Zuordnung nach Datensatz (Tier 0 / Tier 1 / Tier 2)
+
+| Datensatz | Checkpoint / Modell | Aktionsraum | Sensoren / Features | Tier | Primäre Forschungsfrage |
+| :--- | :--- | :---: | :--- | :---: | :--- |
+| **`foil_lifting_box.zarr`** (`State+1`) | **`#0014`** (`0014_abs_wrist_pc`, Ep. 30) | ABS | Wrist + Top-PC ($T_o=2$) | **Tier 1** *(Start-Baseline)* | Referenz für Success-Rate, Tempo & Stabilität ggü. `inv_ctrl_k20` |
+| **`…_recorded_action.zarr`** (`RecAct`) | `#0015` (ABS) / `#0022` (REL) | ABS / REL | Wrist + Top-PC ($T_o=2$) | **— (abgeschlossen)** | 2/2 Boden-Kollisionen (+15 cm Boden-Vorhalt) bereits dokumentiert |
+| **`…_inv_ctrl_k20.zarr`** *(Stufe 1: A/B)* | **`#0033`** (Ep. 70) / **`#0045`** (Ep. 50) | REL / ABS | Wrist + $\Delta z$ ($T_o=4$) | **Tier 1** → **Sieger: Tier 2** | ABS vs. REL bei identischer Sensorik (`Wrist + Δz`) |
+| **`…_inv_ctrl_k20.zarr`** *(Stufe 1: FLARE)* | **`#0050`** (REL, Ep. 60) / **`#0052`** (ABS, Ep. 70) | REL / ABS | Wrist + $\Delta z$ + FLARE ($T_o=4$) | **Tier 1** → **Sieger: Tier 2** | Bringt FLARE (+Dyn/+Geom, 0 ms Overhead) echte Hardware-Verbesserung? |
+| **`…_inv_ctrl_k20.zarr`** *(Stufe 2: RTC)* | **Sieger aus Stufe 1** (`20/18/β=10` vs. `24/10/β=6`) | — | nur Inferenz-Parameter | **Tier 1** *(Störung/Retry)* | Reaktivität & Naht-Glätte durch Mid-Reactive-RTC |
+| **`…_inv_ctrl_k20.zarr`** *(Stufe 3: Perception)* | **`#0032`** (ABS, $T_o=2$, Ep. 70) / **`#0035`** (REL, $T_o=4$, Ep. 70) | ABS / REL | Wrist + Top-PC | **Tier 1** *(Tier 2 falls besser als $\Delta z$)* | Ersetzt 1D-$\Delta z$ die volle 3D-Punktwolke am Roboter? |
+| **`…_inv_ctrl_k20.zarr`** *(Negativ-Kontrolle)* | **`#0039`** (REL, Ep. 70) / **`#0040`** (ABS, Ep. 40) | REL / ABS | Nur Wrist ($T_o=4$) | **Tier 0** *(3–5 Runs, ESC bereit)* | Beleg für Z-Drift / Floor-Overshoot ohne Höhenanker |
+| **`…_inv_ctrl_k20.zarr`** *(Optional: $T_o$)* | `#0032` ($T_o=2$) vs. `#0036` ($T_o=4$) bzw. $T_o=2$ auf Sieger | — | $T_o=2$ vs. $T_o=4$ | **Tier 1** *(optional am Schluss)* | Rechtfertigen 2 Extra-Frames den Aufwand? |
+
+> **Progress-Head:** Durchgängig **`prg_0008_mt_sqrt_inv`** (Shadow-Mode / Stop-Monitor).
+
+### Test-Katalog für Tier 1 ($N=1$) & Tier 2 ($N=3$)
+
+| Block | Variation | Konkrete Bedingungen | Tier 1 ($N=1$) | Tier 2 ($N=3$) | Fokus |
 | :--- | :--- | :--- | :---: | :---: | :--- |
-| **`0029_rel_wrist_height_delta_to4`** (Ep. 60) | Relativ (17D) | Wrist + $\Delta z$ ($T_o=4$, $150\,\text{ms}$) | **Tier 2** | $N=3$ (36 Runs) | Hauptkandidat / Offline-Sieger (Nahtfehler $8.1\,\text{mm}$) |
-| **`0025_rel_wrist_height_delta`** (Ep. 60) | Relativ (17D) | Wrist + $\Delta z$ ($T_o=2$, $50\,\text{ms}$) | **Tier 2** | $N=3$ (36 Runs) | Zeithistorie-Ablation ($T_o=2$ vs. $T_o=4$) |
-| **`0022_rel_wrist_pc_statehist`** (Ep. 50) | Relativ (17D) | Wrist + Top-PC | **Tier 2** | $N=3$ (36 Runs) | Top-Punktwolke vs. lokaler 1D-$\Delta z$ Distanzwert |
-| **`0015_abs_wrist_pc`** (Ep. 70) | Absolut (15D) | Wrist + Top-PC | **Tier 2** | $N=3$ (36 Runs) | Absolut-Baseline mit Führungsbefehl $a_t^{\text{cmd}}$ |
-| **`0023_rel_wrist_only_statehist`** (Ep. 70) | Relativ (17D) | Nur Wrist | **Tier 1** | $N=1$ (12 Runs) | Z-Drift ohne Höhenanker ($\Delta z$ / PC) |
-| **`0024_rel_wrist_front_statehist`** (Ep. 70) | Relativ (17D) | Wrist + Front | **Tier 1** | $N=1$ (12 Runs) | Frontkamera als 2D-Höhenanker für relative Aktionen |
-| **`0014_abs_wrist_pc`** (Ep. 30) | Absolut (15D) | Wrist + Top-PC | **Tier 1** | $N=1$ (12 Runs) | Folgepose $s_{t+1}$ vs. Soll-Kommando $a_t^{\text{cmd}}$ |
-| **`0016_abs_wrist_only`** (Ep. 60) | Absolut (15D) | Nur Wrist | **Tier 1** | $N=1$ (12 Runs) | Absolut ohne PC (Kollision / Z-Drift) |
-| **`0027_abs_wrist_height_delta`** (Ep. 60) | Absolut (15D) | Wrist + $\Delta z$ | **Tier 1** | $N=1$ (12 Runs) | Absolutes Gegenstück zu `0025` ($\Delta z$ in Absolut) |
-
-> **Progress-Head:** Durchgängig **`prg_0001_baseline_v2_clean`** (Epoche 3, Val-Loss $0.078$, FPR $0.78\%$) als Abbruch-Trigger.
-
-### Test-Katalog & Versuchsmatrix ($N=3$, Anker: Mitte / P1 / A-Säule / L1)
-
-| Bereich | Testfall / Variation | Spezifische Bedingung | Runs ($N=1$) | Runs ($N=3$) | Erfolgskriterium |
-| :--- | :--- | :--- | :---: | :---: | :--- |
-| **0. Anker** | Referenz-Setup | $P1$ (Center), Höhe Mitte, A-Säule, Lage $L1$ | 1 | 3 | Hebt Folie sauber über Schwellenhöhe |
-| **1. Höhen** | 3 Höhen | Unten ($z \approx -413\,\text{mm}$), *(Mitte)*, Oben ($z \approx -240\,\text{mm}$) | +2 | +6 | Z-Höhen-Generalisierung ohne Box-Kollision |
-| **2. Positionen** | 5 Startpositionen | *(P1 Center)*, $P2$ (VL), $P3$ (VR), $P4$ (HL), $P5$ (HR) | +4 | +12 | XY-Workspace-Invarianz & Folienfindung |
-| **3. Bauteile** | 3 Geometrien | *(A-Säule)*, B-Säule, Bauteil 3 | +2 | +6 | Visuelle & taktile Invarianz ggü. Werkstück |
-| **4. Schichten** | 3 Folienlagen | *(L1 oben)*, L2 (Zwischenlage), L3 (Bodenfolie) | +2 | +6 | Vereinzelung & Tiefenstaffelung |
-| **5. Reaktivität** | Störungs-/Retry-Test | $P1$, Mitte (Folie wird bei $z_{50\%}$ mutwillig entzogen) | +1 | +3 | Erkennt Folienverlust & setzt zum Neugreifen an |
-| **Gesamt** | **Kompletter Benchmark** | **Alle 5 Testachsen** | **12 Runs** | **36 Runs** | **Dauer: ~15 Min (Tier 1) bzw. ~50 Min (Tier 2)** |
+| **A. Startpositionen** | 5 Positionen (Anker: A-Säule, `L1`) | `P1` (Mitte), `P2` (VL), `P3` (VR), `P4` (HL), `P5` (HR) | 5 Runs | 15 Runs | XY-Generalisierung & sauberes Eintauchen |
+| **B. Folien-Layer** | 3 Lagen auf `P1` (A-Säule) | *(L1 oben)*, **`L2`** (Zwischenlage), **`L3`** (Bodenfolie) | +2 Runs | +6 Runs | Vereinzelung & Tiefenstaffelung über 3 Lagen |
+| **C. Palettenhöhe** | 2 weitere Höhen auf `P1` | z. B. tiefer + höher (je nach Start-Setup) | +2 Runs | +6 Runs | Z-Höhen-Generalisierung ohne Crash |
+| **D. Bauteil-Variation** | 2 weitere Bauteile auf `P1` | *(A-Säule)*, B-Säule, Heckleuchte | +2 Runs | +6 Runs | Visuelle Robustheit ggü. Bauteilgeometrie |
+| **E. Reaktivität / Retry** | Störung auf `P1` | Folie beim Hochheben leicht entziehen / verrutschen | +1 Run | +3 Runs | Erkennt Folienverlust & greift nach |
+| **Gesamt** | **Kompletter Durchlauf** | **Alle 5 Blöcke** | **12 Runs (~15 min)** | **36 Runs (~50 min)** | Vergleichbare Success-Rate, Tempo & Verhalten |
 
 ### In-Episode Abbruch- & Bewertungskriterien
 * **Maximales Zeitfenster (Timeout):** 20 Sekunden (400 Schritte bei 20 Hz).

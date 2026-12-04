@@ -1706,6 +1706,189 @@ def scan_eval_overview() -> Dict[str, Any]:
     }
 
 
+_LEADERBOARD_MODEL_META: Dict[str, Tuple[str, str, str, str]] = {
+    "0014_abs_wrist_pc_e30": ("#0014", "State+1", "ABS", "Wrist + Top-PC (To=2)"),
+    "0032_abs_wrist_pc_inv_ctrl_k20_e70": ("#0032", "inv_ctrl_k20", "ABS", "Wrist + Top-PC (To=2)"),
+    "0033_rel_wrist_hdelta_to4_e70": ("#0033", "inv_ctrl_k20", "REL", "Wrist + Δz (To=4)"),
+    "0035_rel_wrist_pc_to4_e70": ("#0035", "inv_ctrl_k20", "REL", "Wrist + Top-PC (To=4)"),
+    "0039_rel_wrist_only_to4_e70": ("#0039", "inv_ctrl_k20", "REL", "Wrist-only (To=4)"),
+    "0040_abs_wrist_only_to4_e40": ("#0040", "inv_ctrl_k20", "ABS", "Wrist-only (To=4)"),
+    "0045_abs_wrist_hdelta_to4_e50": ("#0045", "inv_ctrl_k20", "ABS", "Wrist + Δz (To=4)"),
+    "0050_rel_flare_off20_dyn_geom_e60": ("#0050", "inv_ctrl_k20", "REL", "Wrist + Δz + FLARE (To=4)"),
+    "0052_abs_flare_off20_dyn_e70": ("#0052", "inv_ctrl_k20", "ABS", "Wrist + Δz + FLARE (To=4)"),
+}
+
+
+def build_eval_leaderboard(since: str = "") -> Dict[str, Any]:
+    """Compute a condition-balanced (macro-averaged) hardware rollout leaderboard."""
+    since_ts = 0.0
+    if since and since.lower() != "all":
+        if since.lower() == "today":
+            since_ts = datetime.datetime.combine(datetime.date.today(), datetime.time.min).timestamp()
+        else:
+            try:
+                since_ts = datetime.datetime.strptime(since, "%Y-%m-%d").timestamp()
+            except ValueError:
+                since_ts = 0.0
+
+    runs_root = REPO_ROOT / "data" / "rollouts" / "runs"
+    by_model_cond: Dict[str, Dict[str, List[Dict[str, Any]]]] = collections.defaultdict(
+        lambda: collections.defaultdict(list)
+    )
+    unlabelled_by_model: Dict[str, int] = collections.Counter()
+    failure_by_model: Dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
+    all_conds_set = set()
+
+    if runs_root.is_dir():
+        for rdir in sorted(runs_root.glob("*/rollout_*")):
+            mf = rdir / "meta.json"
+            if not mf.is_file():
+                continue
+            try:
+                meta = json.loads(mf.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            started_unix = float(meta.get("started_unix") or mf.stat().st_mtime)
+            if since_ts > 0.0 and max(started_unix, mf.stat().st_mtime) < since_ts:
+                continue
+
+            sf = rdir / "summary.json"
+            of = rdir / "outcome.json"
+            summary = json.loads(sf.read_text(encoding="utf-8")) if sf.is_file() else {}
+            outcome = json.loads(of.read_text(encoding="utf-8")) if of.is_file() else {}
+
+            n_chunks = int((summary.get("counts") or {}).get("chunks", 0))
+            verdict = str(outcome.get("verdict") or "").strip().lower()
+            if not verdict:
+                if outcome.get("success") is True:
+                    verdict = "success"
+                elif outcome.get("success") is False:
+                    verdict = "fail"
+                else:
+                    verdict = "unlabelled"
+            if verdict == "pass":
+                verdict = "success"
+
+            if n_chunks == 0 and verdict == "unlabelled":
+                continue
+            if verdict == "void":
+                continue
+
+            model = rdir.parent.name
+            if verdict == "unlabelled":
+                unlabelled_by_model[model] += 1
+                continue
+
+            scene = str(outcome.get("scene") or meta.get("scene") or "unknown")
+            layer = str(outcome.get("foil_layer") or meta.get("foil_layer") or "").strip().upper()
+            pc = str(outcome.get("plan_code") or meta.get("plan_code") or "")
+            m_pos = re.search(r"-(P[1-5])-", pc)
+            pos = m_pos.group(1) if m_pos else (
+                str(meta.get("start_position")) if re.fullmatch(r"P[1-5]", str(meta.get("start_position") or "")) else "P1"
+            )
+            out_cond = str(outcome.get("conditions") or "").strip()
+            txt = " ".join([
+                out_cond if out_cond else str(meta.get("notes") or ""),
+                str(outcome.get("comment") or ""),
+                " ".join(str(t) for t in (outcome.get("tags") or [])),
+            ]).lower()
+            mode = "Retry" if "retry" in txt else "Normal"
+            cond = f"{scene} · {layer} · {pos} · {mode}" if layer else f"{scene} · {pos} · {mode}"
+            all_conds_set.add(cond)
+
+            dur = summary.get("duration_s")
+            by_model_cond[model][cond].append({
+                "verdict": verdict,
+                "mode": mode,
+                "dur_s": float(dur) if dur is not None else None,
+            })
+            if verdict in ("fail", "partial"):
+                fm = str(outcome.get("failure_mode") or "other")
+                cm = str(outcome.get("comment") or "").strip().lower()
+                tag = "part_lifted" if "part_lifted" in cm else fm
+                failure_by_model[model][tag] += 1
+
+    all_conds = sorted(all_conds_set)
+    rows: List[Dict[str, Any]] = []
+    for model in sorted(set(by_model_cond.keys()) | set(unlabelled_by_model.keys())):
+        cmap = by_model_cond.get(model, {})
+        cond_entries = []
+        cond_rates = []
+        n_judged = 0
+        n_succ = 0
+        n_partial = 0
+        n_fail = 0
+        durs_norm: List[float] = []
+        durs_ret: List[float] = []
+
+        for c in sorted(cmap.keys()):
+            items = cmap[c]
+            s_cnt = sum(1 for x in items if x["verdict"] == "success")
+            p_cnt = sum(1 for x in items if x["verdict"] == "partial")
+            f_cnt = sum(1 for x in items if x["verdict"] == "fail")
+            rate = s_cnt / len(items)
+            cond_rates.append(rate)
+            n_judged += len(items)
+            n_succ += s_cnt
+            n_partial += p_cnt
+            n_fail += f_cnt
+            for x in items:
+                if x["dur_s"] is not None:
+                    (durs_ret if x["mode"] == "Retry" else durs_norm).append(x["dur_s"])
+            cond_entries.append({
+                "condition": c,
+                "success": s_cnt,
+                "partial": p_cnt,
+                "fail": f_cnt,
+                "total": len(items),
+                "rate_pct": round(100.0 * rate, 1),
+            })
+
+        macro_pct = round(100.0 * sum(cond_rates) / len(cond_rates), 1) if cond_rates else None
+        raw_pct = round(100.0 * n_succ / n_judged, 1) if n_judged else None
+        short, ds, space, sens = _LEADERBOARD_MODEL_META.get(model, (model, "?", "?", "?"))
+        top_fails = [f"{k} ({v})" for k, v in failure_by_model[model].most_common(2)]
+
+        rows.append({
+            "model": model,
+            "short": short,
+            "dataset": ds,
+            "space": space,
+            "sensors": sens,
+            "macro_success_pct": macro_pct,
+            "raw_success_pct": raw_pct,
+            "n_conditions": len(cond_entries),
+            "n_judged": n_judged,
+            "n_success": n_succ,
+            "n_partial": n_partial,
+            "n_fail": n_fail,
+            "n_unlabelled": int(unlabelled_by_model.get(model, 0)),
+            "avg_dur_normal_s": round(sum(durs_norm) / len(durs_norm), 1) if durs_norm else None,
+            "avg_dur_retry_s": round(sum(durs_ret) / len(durs_ret), 1) if durs_ret else None,
+            "top_failures": top_fails,
+            "conditions": cond_entries,
+        })
+
+    rows.sort(
+        key=lambda r: (
+            r["macro_success_pct"] if r["macro_success_pct"] is not None else -1.0,
+            r["n_conditions"],
+            -(r["avg_dur_normal_s"] or 999.0),
+        ),
+        reverse=True,
+    )
+    for idx, r in enumerate(rows, start=1):
+        r["rank"] = idx
+
+    return {
+        "ok": True,
+        "since": since or "all",
+        "conditions": all_conds,
+        "rows": rows,
+        "total_judged": sum(r["n_judged"] for r in rows),
+    }
+
+
 def read_eval_artifact(run_dir: str, filename: str) -> Tuple[int, Dict[str, Any]]:
     run_host = to_host_path(run_dir)
     if not is_safe_model_path(run_host):
@@ -1995,6 +2178,10 @@ class WorkbenchApp:
         notes = str(body.get("notes") or "").strip()
         bag_wrist = bool(body.get("bag_wrist", True))
         log_pc = bool(body.get("log_pc", True))
+        customer_clip = bool(body.get("customer_clip", False))
+
+        if customer_clip:
+            self.start_customer_cam()
 
         args = [
             "/usr/bin/python3",
@@ -2013,6 +2200,8 @@ class WorkbenchApp:
             args.append("--no-bag-wrist")
         if not log_pc:
             args.append("--no-pc")
+        if customer_clip:
+            args.append("--customer-clip")
         cmd = "exec " + " ".join(args)
         meta = {
             "ckpt": ckpt,
@@ -2022,9 +2211,41 @@ class WorkbenchApp:
             "notes": notes,
             "bag_wrist": bag_wrist,
             "log_pc": log_pc,
+            "customer_clip": customer_clip,
         }
         st = self.procs["logger"].start(cmd, meta, as_host_user=True)
         return {"ok": True, "process": st}
+
+    def start_customer_cam(self) -> Dict[str, Any]:
+        script = REPO_ROOT / "data" / "rollouts" / "tools" / "start_customer_realsense.sh"
+        try:
+            cp = subprocess.run(
+                ["bash", str(script)],
+                capture_output=True,
+                text=True,
+                timeout=20.0,
+                check=False,
+            )
+            out = (cp.stdout or "").strip()
+            err = (cp.stderr or "").strip()
+            if cp.returncode != 0:
+                return {"ok": False, "error": err or out or f"exit {cp.returncode}"}
+            return {"ok": True, "output": out}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def stop_customer_cam(self) -> Dict[str, Any]:
+        try:
+            subprocess.run(
+                ["docker", "rm", "-f", "customer_realsense"],
+                capture_output=True,
+                text=True,
+                timeout=8.0,
+                check=False,
+            )
+            return {"ok": True}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
 
     def gate_start(self, body: Dict[str, Any]) -> Dict[str, Any]:
         with self._gate_lock:
@@ -2075,6 +2296,7 @@ class WorkbenchApp:
                 desired_notes = str(l_cfg.get("notes") or "").strip()
                 desired_bag = bool(l_cfg.get("bag_wrist", True))
                 desired_pc = bool(l_cfg.get("log_pc", True))
+                desired_cust = bool(l_cfg.get("customer_clip", False))
                 desired_meta = {
                     "ckpt": desired_ckpt,
                     "label": desired_label,
@@ -2083,6 +2305,7 @@ class WorkbenchApp:
                     "notes": desired_notes,
                     "bag_wrist": desired_bag,
                     "log_pc": desired_pc,
+                    "customer_clip": desired_cust,
                 }
                 need_start = not self.procs["logger"].is_running()
                 if not need_start and desired_ckpt and self.procs["logger"].meta != desired_meta:
@@ -2321,7 +2544,7 @@ def make_handler(app: WorkbenchApp):
                 return
 
             if path == "/api/state":
-                ros = app.bridge.get_json("/state") or {"ok": False, "cameras": {"wrist": {"source": "OFFLINE"}, "front": {"source": "OFFLINE"}}}
+                ros = app.bridge.get_json("/state") or {"ok": False, "cameras": {"wrist": {"source": "OFFLINE"}, "front": {"source": "OFFLINE"}, "customer": {"source": "OFFLINE"}}}
                 rec_status = el.read_recorder_status()
                 dagger_telem = el.read_json(MOCK_DAGGER_TELEMETRY, None)
                 if dagger_telem and time.time() - float(dagger_telem.get("t") or 0) > 10.0:
@@ -2365,6 +2588,14 @@ def make_handler(app: WorkbenchApp):
                 raw = app.bridge.get_bytes("/cam/wrist.jpg")
                 if not raw and MOCK_LIVE_WRIST.is_file():
                     raw = MOCK_LIVE_WRIST.read_bytes()
+                if raw:
+                    self._send_bytes(200, "image/jpeg", raw)
+                else:
+                    self._send_json(503, {"ok": False, "error": "bridge offline"})
+                return
+
+            if path == "/api/cam/customer.jpg":
+                raw = app.bridge.get_bytes("/cam/customer.jpg")
                 if raw:
                     self._send_bytes(200, "image/jpeg", raw)
                 else:
@@ -2465,6 +2696,12 @@ def make_handler(app: WorkbenchApp):
                 rd = (qs.get("run_dir") or [""])[0]
                 code, payload = read_eval_artifact(rd, ".hydra/config.yaml")
                 self._send_json(code, payload)
+                return
+
+            if path == "/api/eval/leaderboard":
+                qs = urllib.parse.parse_qs(query)
+                since = (qs.get("since") or [""])[0].strip()
+                self._send_json(200, build_eval_leaderboard(since=since))
                 return
 
             if path == "/api/behavior_graphs/status":
@@ -2571,6 +2808,22 @@ def make_handler(app: WorkbenchApp):
             if path == "/api/gate/stop":
                 res = app.gate_stop()
                 self._send_json(200, res)
+                return
+
+            if path == "/api/gate/release":
+                dur = float(body.get("duration_s", 1.2)) if isinstance(body, dict) else 1.2
+                ok, res = app.bridge.post_json("/gate/release", {"duration_s": dur}, timeout=0.6)
+                self._send_json(200 if ok else 503, {"ok": ok, **res})
+                return
+
+            if path == "/api/customer_cam/start":
+                res = app.start_customer_cam()
+                self._send_json(200 if res.get("ok") else 500, res)
+                return
+
+            if path == "/api/customer_cam/stop":
+                res = app.stop_customer_cam()
+                self._send_json(200 if res.get("ok") else 500, res)
                 return
 
             if path == "/api/telemetry/reset":

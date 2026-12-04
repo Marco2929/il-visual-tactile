@@ -62,6 +62,7 @@ export default function App() {
     loggerNotes: 'Pallet nominal height',
     loggerBagWrist: true,
     loggerLogPc: true,
+    loggerCustomerClip: false,
   })
 
   const showToast = useCallback((msg: string, isErr = false) => {
@@ -160,6 +161,47 @@ export default function App() {
       window.clearInterval(id)
     }
   }, [tab])
+
+  // After a reload the form would fall back to the first curated model. If a policy/logger
+  // is already running server-side, adopt its parameters once so a Gate start does not
+  // restart the logger under the wrong label/checkpoint.
+  const adoptedRunningRef = useRef(false)
+  useEffect(() => {
+    if (adoptedRunningRef.current || !appState || !initialConfigAppliedRef.current) return
+    adoptedRunningRef.current = true
+    const pol = appState.processes?.policy
+    const lg = appState.processes?.logger
+    const pm = (pol?.running ? pol.meta : {}) as Record<string, any>
+    const lm = (lg?.running ? lg.meta : {}) as Record<string, any>
+    if (!pol?.running && !lg?.running) return
+    const patch: Partial<DeployFormState> = {}
+    if (pm.mode === 'deploy' || pm.mode === 'deploy_relative' || pm.mode === 'mock') patch.mode = pm.mode
+    const runDir = pm.run_dir || lm.run_dir
+    if (runDir) patch.runDir = runDir
+    const ckpt = pm.ckpt_file || lm.ckpt
+    if (ckpt) patch.ckptFile = ckpt
+    if (lm.label) {
+      patch.loggerLabel = lm.label
+    } else if (runDir) {
+      const base = String(runDir).split('/').pop() || ''
+      const hit = config?.catalog?.curated?.find((c) => String(c.run_dir).split('/').pop() === base)
+      if (hit) patch.loggerLabel = hit.default_label
+    }
+    if (typeof lm.inference_steps === 'number') patch.inferenceSteps = lm.inference_steps
+    if (typeof lm.customer_clip === 'boolean') patch.loggerCustomerClip = lm.customer_clip
+    if (typeof lm.bag_wrist === 'boolean') patch.loggerBagWrist = lm.bag_wrist
+    if (typeof lm.log_pc === 'boolean') patch.loggerLogPc = lm.log_pc
+    setDeployForm((prev) => ({ ...prev, ...patch }))
+  }, [appState, config])
+
+  // Logger notes always follow the Normal/Retry toggle stored in the server-side preset,
+  // so the toggle shown in the UI is exactly what gets logged (also after a reload).
+  const presetNotes = (appState?.preset ?? config?.preset)?.notes
+  useEffect(() => {
+    if (presetNotes === undefined || presetNotes === null) return
+    const want = String(presetNotes).trim().toLowerCase() === 'retry' ? 'Retry' : ''
+    setDeployForm((prev) => (prev.loggerNotes === want ? prev : { ...prev, loggerNotes: want }))
+  }, [presetNotes])
 
   useEffect(() => {
     if (tab !== 'live' && tab !== 'dagger' && tab !== 'record') return

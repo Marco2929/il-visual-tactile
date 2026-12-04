@@ -84,6 +84,10 @@ export const LiveMonitorTab: React.FC<Props> = ({
   const eeBorder = sid !== null && ACCENT_HEX[sid] ? ACCENT_HEX[sid] : '#23324d'
   const wristB = camBadge(ros?.cameras?.wrist?.source)
   const frontB = camBadge(ros?.cameras?.front?.source)
+  const custSrc = ros?.cameras?.customer?.source
+  const custB = custSrc === 'WAITING' || custSrc === 'STALE' || !custSrc
+    ? { label: 'OFFLINE', cls: 'bg-slate-900/80 border-slate-600/70 text-slate-400' }
+    : camBadge(custSrc)
 
   const handleGateStart = async (direct = false) => {
     setGateBusy(true)
@@ -105,6 +109,7 @@ export const LiveMonitorTab: React.FC<Props> = ({
           notes: deployForm.loggerNotes,
           bag_wrist: deployForm.loggerBagWrist,
           log_pc: deployForm.loggerLogPc,
+          customer_clip: deployForm.loggerCustomerClip,
         },
       })
       onToast(direct ? 'Direct /policy_gate = true sent' : `Rollout Gate: Arm → ${pos}/${height} & Hand → 0.0`)
@@ -148,9 +153,42 @@ export const LiveMonitorTab: React.FC<Props> = ({
   ]
 
   const gateState = ros?.gate?.status || 'idle'
+  const handErrCode = ros?.hand?.error_code ?? 0
+  const handDisconnected = ros?.hand?.connected === false
+  const handStale = ros?.hand?.age_s != null && ros.hand.age_s > 3.0
+  const handMaxTemp = ros?.hand?.max_temp_c ?? null
+  const gateErr = gateState === 'error'
+  const alertMessage = handErrCode > 0
+    ? `TESOLLO HAND ERROR ${handErrCode} — Hand reagiert nicht! Bitte Hand neu starten / power-cyclen.`
+    : handDisconnected
+      ? 'TESOLLO HAND DISCONNECTED — Verbindung verloren!'
+      : gateErr
+        ? ros?.gate?.detail || 'Rollout Gate Error'
+        : null
 
   return (
     <div className="space-y-4">
+      {alertMessage && (
+        <div className="rounded-2xl bg-rose-950/95 border-2 border-rose-500 text-rose-100 px-5 py-3.5 shadow-xl flex items-center justify-between gap-4">
+          <div className="flex items-start gap-3 min-w-0">
+            <span className="mt-1.5 w-2.5 h-2.5 rounded-full bg-rose-400 animate-pulse shrink-0" />
+            <div className="min-w-0">
+              <div className="text-[11px] font-extrabold uppercase tracking-[0.12em] text-rose-300">
+                HAND / GATE SAFETY STOP
+              </div>
+              <div className="text-sm sm:text-base font-bold text-white break-words mt-0.5">
+                {alertMessage}
+              </div>
+            </div>
+          </div>
+          {ros?.hand?.hottest_joint && handMaxTemp != null && (
+            <span className="shrink-0 text-xs font-mono px-2.5 py-1 rounded-lg bg-rose-900/90 border border-rose-400/50 text-rose-100">
+              {ros.hand.hottest_joint}: {handMaxTemp.toFixed(1)}°C
+            </span>
+          )}
+        </div>
+      )}
+
       {/* Top Row: Hero Banner + Quick Rollout Gate Control */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         <div
@@ -227,9 +265,43 @@ export const LiveMonitorTab: React.FC<Props> = ({
                 ))}
               </div>
             </div>
-            <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-slate-800/90 text-slate-300 tabular-mono">
-              Gate: {gateState}
-            </span>
+            <div className="flex items-center gap-1.5">
+              {ros?.hand?.age_s != null && (
+                <span
+                  title={
+                    ros.hand.hottest_joint && handMaxTemp != null
+                      ? `Hottest: ${ros.hand.hottest_joint} (${handMaxTemp.toFixed(1)}°C)`
+                      : 'Tesollo DG-5F Hand Status'
+                  }
+                  className={`text-[11px] font-semibold px-2 py-0.5 rounded-md border tabular-mono ${
+                    handErrCode > 0 || handDisconnected || handStale
+                      ? 'bg-rose-950 border-rose-500 text-rose-200'
+                      : handMaxTemp != null && handMaxTemp >= 58
+                        ? 'bg-amber-950 border-amber-500 text-amber-200'
+                        : 'bg-emerald-950/80 border-emerald-500/60 text-emerald-200'
+                  }`}
+                >
+                  {handErrCode > 0
+                    ? `Hand ERR ${handErrCode}`
+                    : handDisconnected || handStale
+                      ? 'Hand OFF'
+                      : handMaxTemp != null && handMaxTemp >= 58
+                        ? `Hand ${handMaxTemp.toFixed(0)}°C`
+                        : handMaxTemp != null
+                          ? `Hand OK · ${handMaxTemp.toFixed(0)}°C`
+                          : 'Hand OK'}
+                </span>
+              )}
+              <span
+                className={`text-[11px] font-semibold px-2 py-0.5 rounded-md tabular-mono ${
+                  gateErr
+                    ? 'bg-rose-950 border border-rose-500 text-rose-200'
+                    : 'bg-slate-800/90 text-slate-300'
+                }`}
+              >
+                Gate: {gateState}
+              </span>
+            </div>
           </div>
 
           {/* Position + Height + Notes */}
@@ -277,6 +349,41 @@ export const LiveMonitorTab: React.FC<Props> = ({
                 </button>
               ))}
             </div>
+            {(() => {
+              const isRetry = (deployForm.loggerNotes || '').trim().toLowerCase() === 'retry'
+              return (
+                <div className="flex items-center gap-1 bg-[#0b1120] p-1 rounded-lg border border-slate-800">
+                  <button
+                    type="button"
+                    title="Normaler Rollout (setzt Notes leer)"
+                    onClick={() => {
+                      onUpdateForm({ loggerNotes: '' })
+                      onUpdatePreset?.({ notes: '' })
+                    }}
+                    className={`px-2 py-1 text-xs font-bold rounded-md transition cursor-pointer ${
+                      !isRetry ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white hover:bg-slate-800'
+                    }`}
+                  >
+                    Normal
+                  </button>
+                  <button
+                    type="button"
+                    title="Retry-Rollout (setzt Notes = 'Retry')"
+                    onClick={() => {
+                      onUpdateForm({ loggerNotes: 'Retry' })
+                      onUpdatePreset?.({ notes: 'Retry' })
+                    }}
+                    className={`px-2 py-1 text-xs font-bold rounded-md transition cursor-pointer ${
+                      isRetry
+                        ? 'bg-amber-600 text-white shadow-[0_0_10px_rgba(245,158,11,0.45)]'
+                        : 'text-slate-400 hover:text-white hover:bg-slate-800'
+                    }`}
+                  >
+                    Retry
+                  </button>
+                </div>
+              )
+            })()}
             <select
               value={preset?.bauteil || ''}
               onChange={(e) => onUpdatePreset?.({ bauteil: e.target.value || null })}
@@ -299,15 +406,44 @@ export const LiveMonitorTab: React.FC<Props> = ({
           </div>
 
           <div className="flex items-center justify-between gap-2 pt-0.5">
-            <label className="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={autoLogger}
-                onChange={(e) => setAutoLogger(e.target.checked)}
-                className="rounded accent-sky-500"
-              />
-              <span>Auto-logger before gate</span>
-            </label>
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={autoLogger}
+                  onChange={(e) => setAutoLogger(e.target.checked)}
+                  className="rounded accent-sky-500"
+                />
+                <span>Auto-logger</span>
+              </label>
+              <label
+                className="flex items-center gap-1.5 text-xs text-amber-200 cursor-pointer select-none"
+                title="Startet den externen RealSense-Docker (RGB-only, beste Auflösung) und speichert pro Rollout eine customer_clip.mp4"
+              >
+                <input
+                  type="checkbox"
+                  checked={deployForm.loggerCustomerClip}
+                  onChange={async (e) => {
+                    const next = e.target.checked
+                    onUpdateForm({ loggerCustomerClip: next })
+                    try {
+                      if (next) {
+                        onToast('Starte RealSense Customer-Cam Docker...')
+                        const res = await apiPost<{ ok: boolean; output?: string }>('/api/customer_cam/start', {})
+                        onToast(res.output?.split('\n').pop() || 'RealSense Customer-Cam aktiv')
+                      } else {
+                        await apiPost('/api/customer_cam/stop', {})
+                        onToast('RealSense Customer-Cam gestoppt')
+                      }
+                    } catch (err) {
+                      onToast((err as Error).message, true)
+                    }
+                  }}
+                  className="rounded accent-amber-500"
+                />
+                <span>Customer Clip</span>
+              </label>
+            </div>
             <div className="flex items-center gap-2">
               <button
                 type="button"
@@ -325,6 +461,21 @@ export const LiveMonitorTab: React.FC<Props> = ({
                 className="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-slate-700 hover:bg-slate-600 text-slate-200 transition cursor-pointer"
               >
                 Gate True
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await apiPost('/api/gate/release', { duration_s: 1.2 })
+                    onToast('Pinch Release (1.2s): Daumen/Zeigefinger geöffnet — Policy läuft weiter')
+                  } catch (e) {
+                    onToast((e as Error).message, true)
+                  }
+                }}
+                title="Öffnet nur Daumen/Zeigefinger für 1,2 s (Daumen bleibt in Pinch-Position, Policy läuft für Retry-Test weiter)"
+                className="px-2.5 py-1.5 rounded-lg text-xs font-bold bg-amber-600 hover:bg-amber-500 text-white shadow-sm transition cursor-pointer"
+              >
+                Release
               </button>
               <button
                 type="button"
@@ -457,7 +608,7 @@ export const LiveMonitorTab: React.FC<Props> = ({
           <div className="bg-[#131c31] rounded-2xl border border-[#23324d] p-4 shadow-lg space-y-3">
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-bold text-slate-100">Live Cameras</h3>
-              <span className="text-[11px] text-slate-400">Wrist (Gemini) + Front (ZED 2i)</span>
+              <span className="text-[11px] text-slate-400">Wrist (Gemini) + Front (ZED 2i) + Customer (RealSense)</span>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="space-y-1.5">
@@ -490,6 +641,22 @@ export const LiveMonitorTab: React.FC<Props> = ({
                   <img
                     src={`/api/cam/front.jpg?t=${camTick}`}
                     alt="Front Camera"
+                    className="w-full h-full object-contain block"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1.5 sm:col-span-2">
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-xs font-semibold text-slate-300">Customer (RealSense)</span>
+                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${custB.cls}`}>
+                    {custB.label}
+                  </span>
+                </div>
+                <div className="rounded-xl overflow-hidden bg-[#0b1120] aspect-video border border-[#23324d]">
+                  <img
+                    src={`/api/cam/customer.jpg?t=${camTick}`}
+                    alt="Customer Camera"
                     className="w-full h-full object-contain block"
                   />
                 </div>

@@ -44,6 +44,7 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import signal
 import subprocess
 import time
@@ -54,9 +55,13 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from geometry_msgs.msg import PoseStamped
-from sensor_msgs.msg import JointState, PointCloud2
+from sensor_msgs.msg import Image, JointState, PointCloud2
 from sensor_msgs_py import point_cloud2
 from std_msgs.msg import Bool, Float32MultiArray, Float64MultiArray, String
+try:
+    import cv2
+except ImportError:
+    cv2 = None
 
 # Mirrors deploy.py: ARM_JOINT_NAMES + FULL_HAND_JOINTS, finger-major. The
 # order matters because a snapshot is only written once every one of these is
@@ -90,6 +95,8 @@ WRIST_COLOR_TOPIC = os.environ.get(
 # points, already cropped, FPS-sampled and in base_link - i.e. exactly the
 # encoder input. No resolution question here, unlike the wrist image.
 DEBUG_PC_TOPIC = "/debug_pc"
+CUSTOMER_COLOR_TOPIC = os.environ.get(
+    "CUSTOMER_COLOR_TOPIC", "/customer_cam/customer_cam/color/image_raw")
 
 
 def _sanitise(name: str) -> str:
@@ -247,6 +254,19 @@ class RolloutLogger(Node):
             self.create_subscription(PointCloud2, DEBUG_PC_TOPIC,
                                      self._pc_cb, qos_pc)
 
+        self._cust_writer = None
+        self._cust_frames = 0
+        self._cust_init_frames = []
+        self._cust_init_ts = []
+        self._cust_fps = 15.0
+        self._cust_path = None
+        if args.customer_clip:
+            qos_cust = QoSProfile(depth=5,
+                                  reliability=ReliabilityPolicy.BEST_EFFORT,
+                                  history=HistoryPolicy.KEEP_LAST)
+            self.create_subscription(Image, args.customer_topic,
+                                     self._customer_img_cb, qos_cust)
+
         self.get_logger().info(f"checkpoint : {args.ckpt}")
         self.get_logger().info(f"output     : {self.root}")
         self.get_logger().info(f"next index : rollout_{self.idx:03d}")
@@ -254,6 +274,8 @@ class RolloutLogger(Node):
             f"wrist bag  : {WRIST_COLOR_TOPIC if args.bag_wrist else 'off'}")
         self.get_logger().info(
             f"debug_pc   : {DEBUG_PC_TOPIC if args.log_pc else 'off'}")
+        self.get_logger().info(
+            f"cust clip  : {args.customer_topic if args.customer_clip else 'off'}")
         self.get_logger().info(
             "waiting for /policy_gate=true. Start this node BEFORE publishing "
             "the gate - `pub --once` is volatile and is not replayed.")
@@ -369,8 +391,19 @@ class RolloutLogger(Node):
 
         cond = dict(self.latest_condition)
         gate_ctx = dict(self.latest_gate_cmd)
-        start_pos = gate_ctx.get("position") or cond.get("position")
-        start_height = gate_ctx.get("height") or cond.get("boxhoehe")
+        raw_pos = str(gate_ctx.get("position") or "").strip().upper()
+        cond_pos = str(cond.get("position") or "").strip().upper()
+        start_pos = raw_pos if re.fullmatch(r"P[1-5]", raw_pos) else (
+            cond_pos if re.fullmatch(r"P[1-5]", cond_pos) else None
+        )
+        raw_h = str(gate_ctx.get("height") or "").strip().lower()
+        cond_h = str(cond.get("boxhoehe") or "").strip().lower()
+        scene_h = str(cond.get("scene") or "").split("/")[0].strip().lower()
+        start_height = raw_h if raw_h in ("unten", "mitte", "oben") else (
+            cond_h if cond_h in ("unten", "mitte", "oben") else (
+                scene_h if scene_h in ("unten", "mitte", "oben") else None
+            )
+        )
         start_mode = gate_ctx.get("start_mode") or cond.get("start_mode") or ("rollout_gate" if gate_ctx else "direct")
         eff_notes = str(cond.get("notes") or "").strip() or self.args.notes
 
@@ -415,9 +448,94 @@ class RolloutLogger(Node):
         self.emb_layers = {}
         self.emb_times = []
         self.emb_anchors = []
+        self._cust_writer = None
+        self._cust_frames = 0
+        self._cust_init_frames = []
+        self._cust_init_ts = []
+        self._cust_path = (self.dir / "customer_clip.mp4") if self.args.customer_clip else None
 
         self.active = True
         self.get_logger().info(f"[REC] rollout_{self.idx:03d} started")
+
+    def _open_customer_writer(self, w: int, h: int, fps: float):
+        for codec in ("avc1", "mp4v"):
+            writer = cv2.VideoWriter(
+                str(self._cust_path), cv2.VideoWriter_fourcc(*codec), fps, (w, h)
+            )
+            if writer.isOpened():
+                if codec != "avc1":
+                    self.get_logger().warn(
+                        f"avc1 VideoWriter unavailable; fell back to {codec}"
+                    )
+                return writer
+        self.get_logger().error(f"Failed to open VideoWriter at {self._cust_path}")
+        return None
+
+    def _stop_customer_clip(self):
+        if self._cust_writer is None and self._cust_init_frames and cv2 is not None and self._cust_path is not None:
+            h, w = self._cust_init_frames[0].shape[:2]
+            if len(self._cust_init_ts) >= 2:
+                dt_total = max(1e-3, self._cust_init_ts[-1] - self._cust_init_ts[0])
+                fps = max(6.0, min(30.0, round((len(self._cust_init_frames) - 1) / dt_total)))
+            else:
+                fps = 15.0
+            writer = self._open_customer_writer(w, h, fps)
+            if writer is not None:
+                self._cust_writer = writer
+                for frame in self._cust_init_frames:
+                    self._cust_writer.write(frame)
+                    self._cust_frames += 1
+        if self._cust_writer is not None:
+            try:
+                self._cust_writer.release()
+            except Exception:
+                pass
+            self._cust_writer = None
+        self._cust_init_frames = []
+        self._cust_init_ts = []
+
+    def _customer_img_cb(self, msg: Image):
+        if not self.active or not self.args.customer_clip or cv2 is None or self._cust_path is None:
+            return
+        try:
+            h, w = int(msg.height), int(msg.width)
+            if h <= 0 or w <= 0:
+                return
+            arr = np.frombuffer(msg.data, dtype=np.uint8)
+            enc = msg.encoding.lower()
+            if enc in ("rgb8", "bgr8"):
+                img = arr[: h * msg.step].reshape(h, msg.step // 3, 3)[:, :w, :]
+                bgr = img[:, :, ::-1].copy() if enc == "rgb8" else np.ascontiguousarray(img)
+            elif enc in ("rgba8", "bgra8"):
+                img = arr[: h * msg.step].reshape(h, msg.step // 4, 4)[:, :w, :3]
+                bgr = img[:, :, ::-1].copy() if enc == "rgba8" else np.ascontiguousarray(img)
+            else:
+                return
+            now_t = time.monotonic()
+            if self._cust_writer is None:
+                self._cust_init_frames.append(bgr)
+                self._cust_init_ts.append(now_t)
+                if len(self._cust_init_frames) < 5:
+                    return
+                dt_total = max(1e-3, self._cust_init_ts[-1] - self._cust_init_ts[0])
+                fps = max(6.0, min(30.0, round((len(self._cust_init_frames) - 1) / dt_total)))
+                self._cust_fps = fps
+                writer = self._open_customer_writer(w, h, fps)
+                if writer is None:
+                    self._cust_init_frames = []
+                    self._cust_init_ts = []
+                    return
+                self._cust_writer = writer
+                for frame in self._cust_init_frames:
+                    self._cust_writer.write(frame)
+                    self._cust_frames += 1
+                self._cust_init_frames = []
+                self._cust_init_ts = []
+                return
+            self._cust_writer.write(bgr)
+            self._cust_frames += 1
+        except Exception as e:
+            self.get_logger().warn(f"Customer clip frame error: {e}", throttle_duration_sec=2.0)
 
     def _stop(self, reason: str):
         if not self.active:
@@ -428,6 +546,7 @@ class RolloutLogger(Node):
         # Stopped before the jsonl files are closed so the bag's own flush
         # overlaps with nothing that could still be written.
         self._stop_bag()
+        self._stop_customer_clip()
 
         for f in self.files.values():
             try:
@@ -446,6 +565,8 @@ class RolloutLogger(Node):
             "pc_frames": len(self.pc_times),
             "embedding_frames": len(self.emb_times),
             "embedding_layers": sorted(self.emb_layers.keys()),
+            "customer_clip_frames": self._cust_frames,
+            "customer_clip_file": "customer_clip.mp4" if self._cust_frames > 0 else None,
             "stopped_wall": datetime.now().isoformat(),
         }
         with open(self.dir / "summary.json", "w") as f:
@@ -734,11 +855,14 @@ class RolloutLogger(Node):
             detail = text.split("|", 1)[1]
             bits = detail.split(":")
             if len(bits) >= 2 and bits[0]:
-                self.latest_gate_cmd = {
-                    "position": bits[0].upper(),
-                    "height": bits[1].lower(),
-                    "start_mode": "rollout_gate",
-                }
+                pos_cand = bits[0].strip().upper()
+                h_cand = bits[1].strip().lower()
+                if re.fullmatch(r"P[1-5]", pos_cand) and h_cand in ("unten", "mitte", "oben"):
+                    self.latest_gate_cmd = {
+                        "position": pos_cand,
+                        "height": h_cand,
+                        "start_mode": "rollout_gate",
+                    }
         elif text.startswith("active|") or text == "active":
             if not self.active:
                 self._start()
@@ -746,6 +870,9 @@ class RolloutLogger(Node):
             if self.active:
                 reason = "policy_done" if "DONE" in text.upper() else "gate_closed"
                 self._stop(reason)
+        elif text.startswith("error|") or text == "error":
+            if self.active:
+                self._stop("hand_error")
 
     def _condition_cb(self, msg: String):
         try:
@@ -783,7 +910,11 @@ def main():
     ap.add_argument("--no-pc", dest="log_pc", action="store_false",
                     help=f"do not log {DEBUG_PC_TOPIC} (~12 KB/frame as "
                          f"float16, ~6 MB per 25 s rollout)")
-    ap.set_defaults(bag_wrist=True, log_pc=True)
+    ap.add_argument("--customer-clip", dest="customer_clip", action="store_true",
+                    help="record high-quality MP4 clip from external RealSense camera")
+    ap.add_argument("--customer-topic", default=CUSTOMER_COLOR_TOPIC,
+                    help=f"ROS 2 Image topic for customer clip (default {CUSTOMER_COLOR_TOPIC})")
+    ap.set_defaults(bag_wrist=True, log_pc=True, customer_clip=False)
     args = ap.parse_args()
 
     rclpy.init()

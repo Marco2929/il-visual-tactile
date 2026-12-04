@@ -53,6 +53,7 @@ import csv
 import json
 import os
 import pathlib
+import re
 import subprocess
 import tempfile
 from datetime import datetime
@@ -156,20 +157,28 @@ def blank_outcome(d: pathlib.Path, ckpt: str) -> dict:
     """
     meta = read_json(d / "meta.json")
     summary = read_json(d / "summary.json")
-    start_pos = meta.get("start_position")
-    start_height = meta.get("start_height")
-    start_mode = meta.get("start_mode")
-    part = meta.get("part")
-    foil_layer = meta.get("foil_layer")
     scene = meta.get("scene")
     plan_code = meta.get("plan_code")
+    raw_pos = str(meta.get("start_position") or "").strip().upper()
+    m_pos = re.search(r"-(P[1-5])-", str(plan_code or ""))
+    start_pos = raw_pos if re.fullmatch(r"P[1-5]", raw_pos) else (m_pos.group(1) if m_pos else None)
+    raw_h = str(meta.get("start_height") or "").strip().lower()
+    scene_h = str(scene or "").split("/")[0].strip().lower()
+    start_height = raw_h if raw_h in ("unten", "mitte", "oben") else (
+        scene_h if scene_h in ("unten", "mitte", "oben") else None
+    )
+    start_mode = meta.get("start_mode")
+    part = meta.get("part") or (str(scene).split("/")[1].strip() if scene and "/" in str(scene) else None)
+    foil_layer = meta.get("foil_layer")
 
     notes = str(meta.get("notes") or "").strip()
-    struct_parts = [p for p in (start_pos, start_height, part, foil_layer) if p]
+    if re.match(r"^(settle|hand)\s*/", notes, re.I):
+        notes = ""
+    struct_parts = [str(p) for p in (start_height, part, foil_layer, start_pos) if p]
     conditions_str = notes or (" / ".join(struct_parts) if struct_parts else "")
     auto_tags = []
-    for tok in (start_pos, start_height, part, foil_layer):
-        if tok and tok not in auto_tags:
+    for tok in (start_height, part, foil_layer, start_pos):
+        if tok and str(tok) not in auto_tags:
             auto_tags.append(str(tok))
 
     return {

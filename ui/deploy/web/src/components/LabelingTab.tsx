@@ -5,8 +5,45 @@ import {
   RolloutDetailResponse,
   RolloutGroupSummary,
   RolloutListItem,
+  RolloutOutcome,
 } from '../types'
 import { RolloutMiniCharts } from './CanvasPlots'
+
+interface CleanSetup {
+  height: string
+  part: string
+  layer: string
+  pos: string
+  isRetry: boolean
+  cleanCond: string
+}
+
+function extractCleanSetup(
+  meta?: Record<string, unknown> | null,
+  outcome?: Partial<RolloutOutcome> | null,
+): CleanSetup {
+  const m = (meta || {}) as Record<string, unknown>
+  const sceneStr = String(outcome?.scene || m.scene || '').trim()
+  const sceneParts = sceneStr.includes('/') ? sceneStr.split('/') : []
+  const rawHeight = String(outcome?.start_height || m.start_height || '').trim().toLowerCase()
+  const sceneH = (sceneParts[0] || '').trim().toLowerCase()
+  const validH = (v: string) => (v === 'unten' || v === 'mitte' || v === 'oben' ? v : '')
+  const height = validH(sceneH) || validH(rawHeight)
+  const part = String(outcome?.part || m.part || sceneParts[1] || '').trim()
+  const layer = String(outcome?.foil_layer || m.foil_layer || '').trim().toUpperCase()
+  const rawPos = String(outcome?.start_position || m.start_position || '').trim().toUpperCase()
+  const planCode = String(outcome?.plan_code || m.plan_code || '')
+  const posMatch = planCode.match(/-(P[1-5])-/)
+  const pos = /^P[1-5]$/.test(rawPos) ? rawPos : posMatch ? posMatch[1] : ''
+  const rawCond = String(outcome?.conditions || m.notes || '').trim()
+  const isRetry =
+    rawCond.toLowerCase().includes('retry') ||
+    String(outcome?.comment || '').toLowerCase().includes('retry') ||
+    String(m.notes || '').toLowerCase().includes('retry')
+  let cleanCond = /^(settle|hand)\s*\//i.test(rawCond) ? '' : rawCond
+  if (cleanCond.toLowerCase() === 'retry') cleanCond = ''
+  return { height, part, layer, pos, isRetry, cleanCond }
+}
 
 interface Props {
   config: ConfigResponse | null
@@ -379,17 +416,42 @@ export const LabelingTab: React.FC<Props> = ({ config, defaultGroup, onToast, th
                       {dur} • {v ? v.toUpperCase() : r.complete ? 'UNLABELLED' : 'REC/INCOMPLETE'}
                     </span>
                   </div>
-                  <div className="text-[11px] text-slate-400 truncate mt-1">
-                    {r.outcome?.failure_mode && r.outcome.failure_mode !== 'none'
-                      ? `[${r.outcome.failure_mode}] `
-                      : ''}
-                    {(r.meta?.start_position || r.outcome?.start_position) && (
-                      <span className="text-sky-400 font-bold mr-1">
-                        {r.meta?.start_position || r.outcome?.start_position}/{r.meta?.start_height || r.outcome?.start_height || 'mitte'}
-                      </span>
-                    )}
-                    {r.meta?.notes || r.outcome?.comment || 'No notes'}
-                  </div>
+                  {(() => {
+                    const s = extractCleanSetup(r.meta, r.outcome)
+                    const fm = r.outcome?.failure_mode && r.outcome.failure_mode !== 'none' ? `[${r.outcome.failure_mode}]` : ''
+                    const noteTxt = r.outcome?.comment || s.cleanCond
+                    return (
+                      <div className="flex flex-wrap items-center gap-1 text-[11px] text-slate-400 mt-1">
+                        {s.height && (
+                          <span className="px-1.5 py-0 rounded bg-indigo-950/80 border border-indigo-700/60 text-indigo-200 font-semibold">
+                            {s.height}
+                          </span>
+                        )}
+                        {s.part && (
+                          <span className="px-1.5 py-0 rounded bg-cyan-950/70 border border-cyan-700/50 text-cyan-200 font-semibold">
+                            {s.part}
+                          </span>
+                        )}
+                        {s.layer && (
+                          <span className="px-1.5 py-0 rounded bg-sky-950/80 border border-sky-700/60 text-sky-300 font-bold">
+                            {s.layer}
+                          </span>
+                        )}
+                        {s.pos && (
+                          <span className="px-1.5 py-0 rounded bg-slate-800 border border-slate-700 text-slate-200 font-bold tabular-mono">
+                            {s.pos}
+                          </span>
+                        )}
+                        {s.isRetry && (
+                          <span className="px-1.5 py-0 rounded bg-amber-950/80 border border-amber-600/60 text-amber-300 font-bold">
+                            Retry
+                          </span>
+                        )}
+                        {fm && <span className="text-rose-300 font-mono">{fm}</span>}
+                        {noteTxt && <span className="truncate text-slate-400">{noteTxt}</span>}
+                      </div>
+                    )
+                  })()}
                 </button>
               )
             })}
@@ -432,32 +494,45 @@ export const LabelingTab: React.FC<Props> = ({ config, defaultGroup, onToast, th
                   </div>
                 </div>
                 <RolloutMiniCharts detail={detail} theme={theme} />
-                {(detail.outcome.conditions || detail.outcome.start_position || detail.outcome.part || detail.outcome.foil_layer) && (
-                  <div className="text-xs text-slate-300 bg-[#0b1120] px-3 py-2 rounded-lg border border-slate-800 flex flex-wrap items-center gap-2">
-                    <span className="text-slate-500 font-semibold">Setup:</span>
-                    {detail.outcome.start_position && (
-                      <span className="px-2 py-0.5 rounded bg-sky-950/70 border border-sky-700/60 text-sky-300 font-bold tabular-mono">
-                        {detail.outcome.start_position}
+                {(() => {
+                  const s = extractCleanSetup(detail.meta, detail.outcome)
+                  if (!s.height && !s.part && !s.layer && !s.pos && !s.cleanCond && !s.isRetry) return null
+                  return (
+                    <div className="text-xs text-slate-300 bg-[#0b1120] px-3 py-2 rounded-lg border border-slate-800 flex flex-wrap items-center gap-2">
+                      <span className="text-slate-500 font-semibold">Setup:</span>
+                      {s.height && (
+                        <span className="px-2 py-0.5 rounded bg-indigo-950/70 border border-indigo-700/60 text-indigo-200 font-bold">
+                          {s.height}
+                        </span>
+                      )}
+                      {s.part && (
+                        <span className="px-2 py-0.5 rounded bg-cyan-950/70 border border-cyan-700/60 text-cyan-300 font-bold">
+                          {s.part}
+                        </span>
+                      )}
+                      {s.layer && (
+                        <span className="px-2 py-0.5 rounded bg-sky-950/70 border border-sky-700/60 text-sky-300 font-bold">
+                          {s.layer}
+                        </span>
+                      )}
+                      {s.pos && (
+                        <span className="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 text-slate-200 font-bold tabular-mono">
+                          {s.pos}
+                        </span>
+                      )}
+                      <span
+                        className={`px-2 py-0.5 rounded border font-bold ${
+                          s.isRetry
+                            ? 'bg-amber-950/70 border-amber-600/60 text-amber-300'
+                            : 'bg-emerald-950/60 border-emerald-700/50 text-emerald-300'
+                        }`}
+                      >
+                        {s.isRetry ? 'Retry' : 'Normal'}
                       </span>
-                    )}
-                    {detail.outcome.start_height && (
-                      <span className="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 text-slate-200 font-bold">
-                        {detail.outcome.start_height}
-                      </span>
-                    )}
-                    {detail.outcome.part && (
-                      <span className="px-2 py-0.5 rounded bg-cyan-950/70 border border-cyan-700/60 text-cyan-300 font-bold">
-                        {detail.outcome.part}
-                      </span>
-                    )}
-                    {detail.outcome.foil_layer && (
-                      <span className="px-2 py-0.5 rounded bg-indigo-950/70 border border-indigo-700/60 text-indigo-300 font-bold">
-                        {detail.outcome.foil_layer}
-                      </span>
-                    )}
-                    {detail.outcome.conditions && <span>{detail.outcome.conditions}</span>}
-                  </div>
-                )}
+                      {s.cleanCond && <span className="text-slate-300">{s.cleanCond}</span>}
+                    </div>
+                  )
+                })()}
               </div>
 
               {/* Annotation Form matching annotate_rollouts.py */}

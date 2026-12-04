@@ -42,9 +42,14 @@ from builtin_interfaces.msg import Duration as DurationMsg
 from geometry_msgs.msg import PoseStamped
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+from sensor_msgs.msg import JointState
 from std_msgs.msg import Bool, Float64MultiArray, String
 from tf2_ros import Buffer, TransformListener
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
+try:
+    from control_msgs.msg import DynamicJointState
+except ImportError:
+    DynamicJointState = None
 try:
     from ur_dashboard_msgs.msg import SafetyMode
 except ImportError:
@@ -70,9 +75,19 @@ except ImportError:
 WORKSPACE_MARGIN_M = 0.25
 WORKSPACE = {
     "x": (-0.523 - WORKSPACE_MARGIN_M, 0.123 + WORKSPACE_MARGIN_M),
-    "y": (-1.230 - WORKSPACE_MARGIN_M, -0.535 + WORKSPACE_MARGIN_M),
+    "y": (-1.20, -0.535 + WORKSPACE_MARGIN_M),
     "z": (-0.080 - WORKSPACE_MARGIN_M, 0.587 + WORKSPACE_MARGIN_M),
 }
+# Radial reach guard from UR10e shoulder (0, 0, 0.1807 m):
+# - Deep inside the box ('unten', z < 0.0) legitimate grasps reach r ~ 1.25-1.27 m,
+#   so allow up to 1.285 m (still below UR10e 1.300 m full-extension singularity).
+# - High above the box (z > 0.25 m, near cell wall / r14 incident at r=1.298 m),
+#   enforce a tighter 1.24 m / y >= -1.14 m guard.
+UR10E_SHOULDER_Z_M = 0.1807
+MAX_REACH_RADIUS_M = 1.285
+HIGH_Z_THRESHOLD_M = 0.25
+HIGH_Z_MAX_REACH_M = 1.24
+HIGH_Z_MIN_Y_M = -1.14
 
 # Reuse the DRTC machinery from the Inspire executor: the LWW schedule and the
 # Butterworth filter are interface-agnostic, and forking them would mean two
@@ -142,19 +157,35 @@ MAX_ROTATION_STEP = 0.15     # quaternion chord distance per tick
 # 1.6 deg/s. These are the degree-domain equivalents.
 HAND_SMOOTHER_CUTOFF_HZ = 3.0
 HAND_DEADBAND_DEG = 0.3      # recorded hand states are quantised to ~0.1 deg
-HAND_MAX_STEP_DEG = 6.0      # 120 deg/s at 20 Hz; joint limit is 180 deg/s
+HAND_MAX_STEP_DEG = 3.0      # 60 deg/s at 20 Hz (reduced from 6.0 for softer pinch)
+# Per-joint upper angle caps (deg) to prevent recorded-action teleop overshoot
+# (e.g. rj_dg_2_2 commanding ~88 deg against thumb contact at ~60 deg).
+HAND_JOINT_MAX_DEG = {
+    "rj_dg_2_2": 64.0,
+    "rj_dg_2_3": 62.0,
+}
+# Temporary pinch-release override (deg) triggered via UI "Release" button:
+# opens ONLY index finger + thumb tip while keeping thumb base in opposition
+# (not flat 0 deg), so the foil drops cleanly mid-lift for Retry testing.
+PINCH_RELEASE_DEFAULT_S = 1.2
+PINCH_RELEASE_OVERRIDE_DEG = {
+    "rj_dg_1_3": 8.0,
+    "rj_dg_1_4": 8.0,
+    "rj_dg_2_2": 5.0,
+    "rj_dg_2_3": 5.0,
+    "rj_dg_2_4": 5.0,
+}
+PINCH_RELEASE_IDLE_THUMB_DEG = {
+    "rj_dg_1_1": 35.0,
+    "rj_dg_1_2": -45.0,
+}
 
 # Time given to the controller to reach each commanded point. One control
 # period is the natural choice: the next action arrives exactly then.
 HAND_POINT_DURATION_S = 1.0 / CONTROL_HZ
-# WARNING: Originally 2.5 s so tick #0 could move slowly from an arbitrary
-# hand pose to the first commanded pose (since _stabilize_hand() does not clamp
-# when _last_hand_deg is None). Lowered to 0.05 s because the hand is now
-# pre-positioned externally before rollout start. Potential failure mode if a
-# rollouts where the hand is NOT near the first action when the policy starts:
-# tick #0 commands the full jump in 50 ms, which can snap the fingers or
-# make the hand trajectory controller saturate/reject the point.
-HAND_INIT_DURATION_S = 0.05
+# Smooth initial ramp (0.5 s) so tick #0 moves gently from open (0 deg) to
+# the first predicted hand pose without snapping at ~1000 deg/s.
+HAND_INIT_DURATION_S = 0.5
 # Time budget when opening all hand joints to 0.0 rad on rollout_gate approach
 # (matches the README test-trajectory duration).
 HAND_OPEN_DURATION_S = 2.5
@@ -197,6 +228,16 @@ SAFE_SAFETY_MODES = (1, 2)
 TRACKING_ERROR_ABORT_M = 0.25
 TRACKING_ERROR_ABORT_RAD = math.radians(45.0)
 
+HAND_DYNAMIC_STATES_TOPIC = f"/{HAND_NS}/dynamic_joint_states"
+HAND_STATE_STALE_TIMEOUT_S = 2.0
+# Defense-in-depth frozen-hand catch (works even without delto_hardware
+# restart or if firmware freezes without setting error_code):
+# Backtested across all 137 rollouts -> 0 false positives (max streak 0.90 s).
+HAND_FREEZE_GRACE_S = 0.8
+HAND_FREEZE_ERR_THUMB_DEG = 20.0
+HAND_FREEZE_MOVE_EPS_DEG = 0.8
+HAND_FREEZE_DURATION_S = 1.2
+
 
 def _quat_angle_rad(q1: np.ndarray, q2: np.ndarray) -> float:
     """Geodesic angular difference in radians between two xyzw quaternions."""
@@ -207,6 +248,38 @@ def _quat_angle_rad(q1: np.ndarray, q2: np.ndarray) -> float:
     dot = abs(float(np.dot(q1 / n1, q2 / n2)))
     dot = min(1.0, max(0.0, dot))
     return 2.0 * math.acos(dot)
+
+
+def check_hand_freeze_step(
+    now: float,
+    activated_t: float,
+    cmd_hand_deg: np.ndarray,
+    actual_hand_deg: np.ndarray,
+    freeze_since: Optional[float],
+    freeze_ref_deg: Optional[np.ndarray],
+    grace_s: float = HAND_FREEZE_GRACE_S,
+    err_thumb_deg: float = HAND_FREEZE_ERR_THUMB_DEG,
+    move_eps_deg: float = HAND_FREEZE_MOVE_EPS_DEG,
+    duration_s: float = HAND_FREEZE_DURATION_S,
+) -> tuple[bool, Optional[float], Optional[np.ndarray], float]:
+    """Return (triggered, new_freeze_since, new_freeze_ref_deg, err_thumb)."""
+    if activated_t <= 0.0 or (now - activated_t) < grace_s:
+        return False, None, None, 0.0
+    err_thumb = float(max(
+        abs(float(cmd_hand_deg[0]) - float(actual_hand_deg[0])),
+        abs(float(cmd_hand_deg[1]) - float(actual_hand_deg[1])),
+    ))
+    if err_thumb <= err_thumb_deg:
+        return False, None, None, err_thumb
+    act8 = np.asarray(actual_hand_deg[:8], dtype=np.float64)
+    if freeze_since is None or freeze_ref_deg is None:
+        return False, now, act8.copy(), err_thumb
+    moved = float(np.max(np.abs(act8 - freeze_ref_deg)))
+    if moved >= move_eps_deg:
+        return False, now, act8.copy(), err_thumb
+    if (now - freeze_since) >= duration_s:
+        return True, freeze_since, freeze_ref_deg, err_thumb
+    return False, freeze_since, freeze_ref_deg, err_thumb
 
 
 class TesolloCartesianExecutor(Node):
@@ -252,11 +325,25 @@ class TesolloCartesianExecutor(Node):
         self._current_pos_height: str = "mitte"
         self._hand_open_deadline: float = 0.0
         self._approach_settle_start: float = 0.0
+        self._pinch_release_until: float = 0.0
 
         # --- UR Safety / Program-Running Interlock ---
         # Defaults to True so setups without io_and_status_controller still work.
         self._robot_program_running: bool = True
         self._safety_ok: bool = True
+
+        # --- Tesollo Hand Fault / Freeze Monitor ---
+        self._hand_error_code: int = 0
+        self._hand_connected: bool = True
+        self._hand_dyn_seen: bool = False
+        self._hand_dyn_last_t: float = 0.0
+        self._hand_fault_latched: Optional[str] = None
+        self._live_hand_deg: Optional[np.ndarray] = None
+        self._live_hand_t: float = 0.0
+        self._hand_name_to_idx = {n: i for i, n in enumerate(HAND_JOINT_NAMES)}
+        self._policy_activated_t: float = 0.0
+        self._hand_freeze_since: Optional[float] = None
+        self._hand_freeze_ref_deg: Optional[np.ndarray] = None
 
         # --- Subscribers ---
         self.create_subscription(
@@ -268,6 +355,24 @@ class TesolloCartesianExecutor(Node):
             Bool, "/policy_done", self._policy_done_cb, 10)
         self.create_subscription(
             String, "/rollout_gate_cmd", self._rollout_gate_cmd_cb, 10)
+
+        joint_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=100,
+            reliability=ReliabilityPolicy.RELIABLE,
+        )
+        self.create_subscription(
+            JointState, "/joint_states", self._joint_state_cb, joint_qos)
+        if DynamicJointState is not None:
+            dyn_qos = QoSProfile(
+                history=HistoryPolicy.KEEP_LAST,
+                depth=1,
+                reliability=ReliabilityPolicy.BEST_EFFORT,
+                durability=DurabilityPolicy.VOLATILE,
+            )
+            self.create_subscription(
+                DynamicJointState, HAND_DYNAMIC_STATES_TOPIC,
+                self._hand_dynamic_state_cb, dyn_qos)
 
         latched_qos = QoSProfile(
             history=HistoryPolicy.KEEP_LAST,
@@ -379,6 +484,96 @@ class TesolloCartesianExecutor(Node):
                 f"UR safety mode restored (mode={msg.mode}).")
 
     # ------------------------------------------------------------------
+    # Tesollo hand fault / freeze monitor
+    # ------------------------------------------------------------------
+
+    def _joint_state_cb(self, msg: JointState):
+        updated = False
+        for name, pos in zip(msg.name, msg.position):
+            idx = self._hand_name_to_idx.get(name)
+            if idx is not None:
+                pos_f = float(pos)
+                if math.isfinite(pos_f):
+                    if self._live_hand_deg is None:
+                        self._live_hand_deg = np.zeros(HAND_DIM, dtype=np.float64)
+                    self._live_hand_deg[idx] = math.degrees(pos_f)
+                    updated = True
+        if updated:
+            self._live_hand_t = time.monotonic()
+
+    def _hand_dynamic_state_cb(self, msg):
+        now = time.monotonic()
+        self._hand_dyn_seen = True
+        self._hand_dyn_last_t = now
+        hand_updated = False
+        for name, iv in zip(msg.joint_names, msg.interface_values):
+            if name == "system":
+                if "error_code" in iv.interface_names:
+                    idx = iv.interface_names.index("error_code")
+                    if idx < len(iv.values):
+                        val = float(iv.values[idx])
+                        if math.isfinite(val):
+                            self._hand_error_code = int(round(val))
+                if "connection_status" in iv.interface_names:
+                    idx = iv.interface_names.index("connection_status")
+                    if idx < len(iv.values):
+                        val = float(iv.values[idx])
+                        if math.isfinite(val):
+                            self._hand_connected = (val >= 0.5)
+                continue
+            jidx = self._hand_name_to_idx.get(name)
+            if jidx is not None and "position" in iv.interface_names:
+                pidx = iv.interface_names.index("position")
+                if pidx < len(iv.values):
+                    pos_f = float(iv.values[pidx])
+                    if math.isfinite(pos_f):
+                        if self._live_hand_deg is None:
+                            self._live_hand_deg = np.zeros(HAND_DIM, dtype=np.float64)
+                        self._live_hand_deg[jidx] = math.degrees(pos_f)
+                        hand_updated = True
+        if hand_updated:
+            self._live_hand_t = now
+
+        fault = self._hand_fault_reason()
+        if fault:
+            if self.policy_active or self._approaching_start_pos:
+                self._abort_hand_fault(fault)
+            elif fault != self._hand_fault_latched:
+                self.get_logger().error(f"[HAND FAULT] {fault}")
+                self._publish_rollout_status("error", fault)
+            self._hand_fault_latched = fault
+        elif self._hand_fault_latched is not None:
+            self.get_logger().info("[HAND OK] Tesollo hand fault cleared.")
+            self._hand_fault_latched = None
+            if not self.policy_active and not self._approaching_start_pos:
+                self._publish_rollout_status("inactive", "Tesollo Hand OK")
+
+    def _hand_fault_reason(self) -> Optional[str]:
+        if self._hand_error_code != 0:
+            return (
+                f"Tesollo Hand Error {self._hand_error_code} — "
+                f"Hand neu starten / power-cyclen!"
+            )
+        if not self._hand_connected:
+            return (
+                "Tesollo Hand disconnected (connection_status=0) — "
+                "Verbindung prüfen!"
+            )
+        if (
+            self._hand_dyn_seen
+            and (time.monotonic() - self._hand_dyn_last_t) > HAND_STATE_STALE_TIMEOUT_S
+        ):
+            return (
+                "Tesollo Hand /dynamic_joint_states Timeout (>2s) — "
+                "Hand-Treiber prüfen!"
+            )
+        return None
+
+    def _abort_hand_fault(self, reason: str):
+        self.get_logger().error(f"[HAND FAULT] {reason}")
+        self._deactivate(reason, status="error")
+
+    # ------------------------------------------------------------------
     # Gate callbacks
     # ------------------------------------------------------------------
 
@@ -390,11 +585,20 @@ class TesolloCartesianExecutor(Node):
                 self._publish_rollout_status(
                     "error", "UR program stopped or safety stop active")
                 return
+            hand_fault = self._hand_fault_reason()
+            if hand_fault:
+                self.get_logger().error(
+                    f"Ignoring /policy_gate=True: {hand_fault}")
+                self._publish_rollout_status("error", hand_fault)
+                return
             self._approaching_start_pos = False
             self._start_target_pose = None
             self._hand_open_deadline = 0.0
             self._approach_settle_start = 0.0
             self.policy_active = True
+            self._policy_activated_t = time.monotonic()
+            self._hand_freeze_since = None
+            self._hand_freeze_ref_deg = None
             self.pose_smoother.reset()
             self.hand_smoother.reset()
             self._last_hand_deg = None
@@ -435,7 +639,19 @@ class TesolloCartesianExecutor(Node):
         if text.lower() in ("stop", "halt", "pause", "false", "0"):
             self._approaching_start_pos = False
             self._start_target_pose = None
+            self._pinch_release_until = 0.0
             self._deactivate("Policy INACTIVE via rollout_gate stop.")
+            return
+
+        if text.lower().startswith("release"):
+            dur_s = PINCH_RELEASE_DEFAULT_S
+            parts_rel = text.replace(":", " ").split()
+            if len(parts_rel) >= 2:
+                try:
+                    dur_s = max(0.3, min(5.0, float(parts_rel[1])))
+                except ValueError:
+                    pass
+            self._trigger_pinch_release(dur_s)
             return
 
         pos_str = "P1"
@@ -477,6 +693,13 @@ class TesolloCartesianExecutor(Node):
                 f"[RolloutGate] Ignoring '{text}': UR program is stopped or safety stop active.")
             self._publish_rollout_status(
                 "error", "UR program stopped or safety stop active")
+            return
+
+        hand_fault = self._hand_fault_reason()
+        if hand_fault:
+            self.get_logger().error(
+                f"[RolloutGate] Ignoring '{text}': {hand_fault}")
+            self._publish_rollout_status("error", hand_fault)
             return
 
         try:
@@ -526,17 +749,40 @@ class TesolloCartesianExecutor(Node):
             f"+ opening hand to 0.0 (target: {np.round(target_pose[:3], 3).tolist()})...")
         self._publish_rollout_status("moving", f"{pos_code}:{height_str}:{mode_lbl}")
 
+    def _trigger_pinch_release(self, duration_s: float):
+        """Open only index + thumb tip for `duration_s` without stopping the policy."""
+        self._pinch_release_until = time.monotonic() + duration_s
+        self.get_logger().info(
+            f"[PinchRelease] Opening thumb/index pinch for {duration_s:.2f}s "
+            f"(policy_active={self.policy_active}).")
+        if not self.policy_active:
+            base_deg = (
+                self._last_hand_deg.copy()
+                if self._last_hand_deg is not None
+                else np.zeros(HAND_DIM, dtype=np.float64)
+            )
+            if self._last_hand_deg is None:
+                for jname, val in PINCH_RELEASE_IDLE_THUMB_DEG.items():
+                    base_deg[HAND_JOINT_NAMES.index(jname)] = val
+            for jname, val in PINCH_RELEASE_OVERRIDE_DEG.items():
+                base_deg[HAND_JOINT_NAMES.index(jname)] = val
+            self._publish_hand_pose(base_deg, 0.4)
+            self._last_hand_deg = base_deg.copy()
+
     def _publish_rollout_status(self, status: str, detail: str = ""):
         msg = String()
         msg.data = f"{status}|{detail}"
         self.rollout_status_pub.publish(msg)
 
-    def _deactivate(self, reason: str):
+    def _deactivate(self, reason: str, status: str = "inactive"):
         self._approaching_start_pos = False
         self._start_target_pose = None
         self._hand_open_deadline = 0.0
         self._approach_settle_start = 0.0
         self.policy_active = False
+        self._policy_activated_t = 0.0
+        self._hand_freeze_since = None
+        self._hand_freeze_ref_deg = None
         self.schedule.flush()
         self.pose_smoother.reset()
         self.hand_smoother.reset()
@@ -551,8 +797,15 @@ class TesolloCartesianExecutor(Node):
         current = self._read_current_pose(timeout_s=0.0)
         if current is not None:
             self._publish_target_pose(current)
-        self.get_logger().info(reason)
-        self._publish_rollout_status("inactive", reason)
+        if status == "error":
+            self.get_logger().error(reason)
+            # Emit 'inactive' first so log_rollout cleanly closes any active
+            # recording before 'error' latches the red UI alert banner.
+            self._publish_rollout_status("inactive", f"ABORTED: {reason}")
+            self._publish_rollout_status("error", reason)
+        else:
+            self.get_logger().info(reason)
+            self._publish_rollout_status("inactive", reason)
 
     # ------------------------------------------------------------------
     # Chunk intake
@@ -614,6 +867,17 @@ class TesolloCartesianExecutor(Node):
                 if current is not None:
                     self._publish_target_pose(current)
             return
+
+        # 0b. Tesollo hand fault interlock (error_code != 0, disconnect, or driver timeout).
+        hand_fault = self._hand_fault_reason()
+        if hand_fault:
+            if self.policy_active or self._approaching_start_pos:
+                self._abort_hand_fault(hand_fault)
+                return
+            elif hand_fault != self._hand_fault_latched:
+                self.get_logger().error(f"[HAND FAULT] {hand_fault}")
+                self._publish_rollout_status("error", hand_fault)
+                self._hand_fault_latched = hand_fault
 
         # 1. Approach defined rollout start position (P1..P5)
         if self._approaching_start_pos and self._start_target_pose is not None:
@@ -701,6 +965,9 @@ class TesolloCartesianExecutor(Node):
             self._last_pose = current if current is not None else self._read_current_pose()
             if self._rollout_auto_activate:
                 self.policy_active = True
+                self._policy_activated_t = time.monotonic()
+                self._hand_freeze_since = None
+                self._hand_freeze_ref_deg = None
                 self.get_logger().info(
                     f"[RolloutGate] Reached start position {self._current_pos_name} "
                     f"({actual_dist * 1000:.0f} mm, "
@@ -753,7 +1020,18 @@ class TesolloCartesianExecutor(Node):
         # No tool-frame correction: the dataset's ee_pose is already tool0.
         smoothed_pose = self.pose_smoother.filter(pose_7d)
         smoothed_hand = self.hand_smoother.filter(hand_deg)
-        smoothed_hand = self._stabilize_hand(smoothed_hand)
+        if time.monotonic() < self._pinch_release_until:
+            for jname, val in PINCH_RELEASE_OVERRIDE_DEG.items():
+                smoothed_hand[HAND_JOINT_NAMES.index(jname)] = val
+            # Allow faster opening (up to 12 deg/tick) during release override
+            if self._last_hand_deg is not None:
+                for jname in PINCH_RELEASE_OVERRIDE_DEG:
+                    idx = HAND_JOINT_NAMES.index(jname)
+                    delta = smoothed_hand[idx] - self._last_hand_deg[idx]
+                    if abs(delta) > 12.0:
+                        smoothed_hand[idx] = self._last_hand_deg[idx] + math.copysign(12.0, delta)
+        else:
+            smoothed_hand = self._stabilize_hand(smoothed_hand)
 
         clamped_pose = self._clamp_pose_delta(smoothed_pose)
         if clamped_pose is None:
@@ -783,6 +1061,39 @@ class TesolloCartesianExecutor(Node):
 
         self._publish_hand_pose(smoothed_hand, hand_duration)
 
+        now_hand = time.monotonic()
+        if now_hand < self._pinch_release_until:
+            self._hand_freeze_since = None
+            self._hand_freeze_ref_deg = None
+        else:
+            if (
+                self._live_hand_t > 0.0
+                and (now_hand - self._live_hand_t) > HAND_STATE_STALE_TIMEOUT_S
+            ):
+                self._abort_hand_fault(
+                    "Tesollo Hand /joint_states Timeout (>2s) — Hand prüfen!"
+                )
+                return
+            if self._live_hand_deg is not None:
+                trig, f_since, f_ref, _ = check_hand_freeze_step(
+                    now=now_hand,
+                    activated_t=self._policy_activated_t,
+                    cmd_hand_deg=smoothed_hand,
+                    actual_hand_deg=self._live_hand_deg,
+                    freeze_since=self._hand_freeze_since,
+                    freeze_ref_deg=self._hand_freeze_ref_deg,
+                )
+                self._hand_freeze_since = f_since
+                self._hand_freeze_ref_deg = f_ref
+                if trig:
+                    act = self._live_hand_deg
+                    self._abort_hand_fault(
+                        f"HAND FROZEN (Tesollo Error 401?) — Daumen reagiert nicht "
+                        f"(cmd=[{smoothed_hand[0]:.0f}°, {smoothed_hand[1]:.0f}°], "
+                        f"ist=[{act[0]:.0f}°, {act[1]:.0f}°]). Hand neu starten!"
+                    )
+                    return
+
         self._last_pose = clamped_pose.copy()
         self._last_hand_deg = smoothed_hand.copy()
 
@@ -798,6 +1109,11 @@ class TesolloCartesianExecutor(Node):
         step clamp ramps them in rather than stepping on the first tick.
         """
         out = np.asarray(hand_deg, dtype=np.float64).ravel().copy()
+        for jname, max_deg in HAND_JOINT_MAX_DEG.items():
+            idx = HAND_JOINT_NAMES.index(jname)
+            if idx < len(out) and out[idx] > max_deg:
+                out[idx] = max_deg
+
         if self._last_hand_deg is None:
             return out
 
@@ -938,6 +1254,14 @@ class TesolloCartesianExecutor(Node):
         if not (WORKSPACE["x"][0] <= x <= WORKSPACE["x"][1] and
                 WORKSPACE["y"][0] <= y <= WORKSPACE["y"][1] and
                 WORKSPACE["z"][0] <= z <= WORKSPACE["z"][1]):
+            return False
+        reach = math.sqrt(x * x + y * y + (z - UR10E_SHOULDER_Z_M) ** 2)
+        max_r = HIGH_Z_MAX_REACH_M if z > HIGH_Z_THRESHOLD_M else MAX_REACH_RADIUS_M
+        if reach > max_r or (z > HIGH_Z_THRESHOLD_M and y < HIGH_Z_MIN_Y_M):
+            self.get_logger().warn(
+                f"Arm target exceeds reach/cell guard (reach={reach:.3f}m > {max_r:.3f}m, "
+                f"xyz=[{x:.3f}, {y:.3f}, {z:.3f}]) - blocking to avoid singularity.",
+                throttle_duration_sec=1.0)
             return False
         return 0.90 <= float(np.linalg.norm(pose_7d[3:7])) <= 1.10
 

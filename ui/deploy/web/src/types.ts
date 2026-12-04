@@ -530,6 +530,14 @@ export interface TelemetryState {
   cameras?: {
     wrist?: { source: string; age_s: number | null }
     front?: { source: string; age_s: number | null }
+    customer?: { source: string; age_s: number | null }
+  }
+  hand?: {
+    error_code: number
+    connected: boolean | null
+    max_temp_c: number | null
+    hottest_joint: string | null
+    age_s: number | null
   }
 }
 
@@ -569,6 +577,7 @@ export interface DeployFormState {
   loggerNotes: string
   loggerBagWrist: boolean
   loggerLogPc: boolean
+  loggerCustomerClip: boolean
 }
 
 export interface RolloutGroupSummary {
@@ -625,6 +634,8 @@ export interface RolloutListItem {
     start_height?: string
     part?: string
     foil_layer?: string
+    scene?: string
+    plan_code?: string
   }
   summary: Record<string, unknown>
 }
